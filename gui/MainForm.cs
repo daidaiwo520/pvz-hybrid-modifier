@@ -59,6 +59,7 @@ namespace PvzTrainerGui
         private bool _hotkeysEnabled;
         private bool _hotkeysRegistered;
         private bool _wasConnected;
+        private bool _isZombieTheme;
         private volatile bool _applyingSavedPrefs;
 
         private const int HotkeyIdSun = 101;
@@ -986,10 +987,11 @@ namespace PvzTrainerGui
                 var ms = ModInstaller.GetState();
                 modReady = ms.FileInstalled && ms.Enabled;
             }
+            bool smartZombieMode = connected && st.InBattle && (HasTrait(traits, "side_zombie") || HasTrait(traits, "feat_izm") || HasTrait(traits, "feat_izm2"));
 
             // Only rebuild Smart page controls when mode or matched items actually change (zero flicker / zero jump)
             var sigBuilder = new System.Text.StringBuilder(256);
-            sigBuilder.Append(connected ? "ON|" : (modReady ? "OFF_READY|" : "OFF_NEED|"));
+            sigBuilder.Append(connected ? (smartZombieMode ? "ON_Z|" : "ON_P|") : (modReady ? "OFF_READY|" : "OFF_NEED|"));
             for (int i = 0; i < recToggles.Count; i++) sigBuilder.Append(recToggles[i].Key).Append(':').Append(recToggles[i].Title).Append('|');
             sigBuilder.Append('#');
             for (int i = 0; i < recActions.Count; i++) sigBuilder.Append(recActions[i].Id).Append('|');
@@ -1043,8 +1045,10 @@ namespace PvzTrainerGui
                 }
                 else
                 {
-                    _cardSmartToggles.HeaderText = "当前适用功能";
-                    _cardSmartToggles.HeaderBadge = recToggles.Count > 0 ? (recToggles.Count + " 项匹配") : "";
+                    _cardSmartToggles.HeaderText = smartZombieMode ? "智能场景 · 僵尸阵营" : "当前适用功能";
+                    _cardSmartToggles.HeaderBadge = smartZombieMode
+                        ? (recToggles.Count > 0 ? ("僵尸阵营 · " + recToggles.Count + " 项匹配") : "僵尸阵营")
+                        : (recToggles.Count > 0 ? (recToggles.Count + " 项匹配") : "");
 
                     for (int i = 0; i < recToggles.Count; i++)
                     {
@@ -1962,6 +1966,43 @@ namespace PvzTrainerGui
             });
         }
 
+        private void ApplyCampTheme(bool zombieSide)
+        {
+            if (_isZombieTheme == zombieSide) return;
+            _isZombieTheme = zombieSide;
+            Palette.SetZombieTheme(zombieSide);
+
+            if (_metricSun != null)
+            {
+                _metricSun.AccentColor = zombieSide ? Palette.AccentText : Palette.Gold;
+                _metricSun.StripeColor = zombieSide ? Palette.Accent : Palette.Gold;
+                _metricSun.Highlighted = zombieSide;
+            }
+            if (_metricWave != null)
+            {
+                _metricWave.AccentColor = Palette.AccentText;
+                _metricWave.StripeColor = Palette.Accent;
+            }
+            if (_lblAccelValue != null)
+            {
+                _lblAccelValue.ForeColor = Palette.AccentText;
+            }
+            if (_lblModStatus != null && _lblModStatus.Text.IndexOf("已安装并启用", StringComparison.Ordinal) >= 0)
+            {
+                _lblModStatus.ForeColor = Palette.AccentText;
+            }
+
+            Invalidate(true);
+            if (zombieSide)
+            {
+                SetFooter("已识别僵尸阵营 · 界面与 F1-F6 快捷键已自动切换为紫色模式");
+            }
+            else
+            {
+                SetFooter(_lastStatus != null && _lastStatus.Connected ? "已切回植物阵营 · 默认主题" : "就绪");
+            }
+        }
+
         private void ApplyStatusToUi(GameStatus st, bool userInitiated)
         {
             _lastStatus = st ?? new GameStatus();
@@ -1969,7 +2010,13 @@ namespace PvzTrainerGui
             if (!_lastStatus.Connected)
             {
                 _wasConnected = false;
+                ApplyCampTheme(false);
                 _statusBadge.SetState(false, "未连接游戏");
+                if (_metricSun.Label != "当前阳光")
+                {
+                    _metricSun.Label = "当前阳光";
+                    _metricSun.Invalidate();
+                }
                 _metricSun.SetData("--", "等待连接");
                 _metricCoin.SetData("--", "钻石 --");
                 _metricWave.SetData("--", "");
@@ -1992,8 +2039,11 @@ namespace PvzTrainerGui
                 return;
             }
 
+            bool zombieSide = _lastStatus.InBattle && (HasTrait(_lastStatus.Traits, "side_zombie") || HasTrait(_lastStatus.Traits, "feat_izm") || HasTrait(_lastStatus.Traits, "feat_izm2"));
+            ApplyCampTheme(zombieSide);
+
             string sceneShort = "主菜单";
-            if (_lastStatus.InBattle) sceneShort = "战斗中";
+            if (_lastStatus.InBattle) sceneShort = zombieSide ? "我是僵尸" : "战斗中";
             else if (_lastStatus.SceneKey == "almanac") sceneShort = "图鉴";
             else if (_lastStatus.SceneKey == "shop") sceneShort = "商店";
             else if (_lastStatus.SceneKey == "levelchoose") sceneShort = "选关";
@@ -2002,7 +2052,6 @@ namespace PvzTrainerGui
             else if (_lastStatus.SceneKey == "sandbox") sceneShort = "沙盒";
             _statusBadge.SetState(true, "已连接 · " + sceneShort);
 
-            bool zombieSide = _lastStatus.InBattle && (HasTrait(_lastStatus.Traits, "side_zombie") || HasTrait(_lastStatus.Traits, "feat_izm") || HasTrait(_lastStatus.Traits, "feat_izm2"));
             string sunLabel = zombieSide ? "当前脑光" : "当前阳光";
             if (_metricSun.Label != sunLabel)
             {
@@ -2022,7 +2071,9 @@ namespace PvzTrainerGui
                 _lastStatus.WaveHpTotal > 0 ? ("HP " + _lastStatus.WaveHp + "/" + _lastStatus.WaveHpTotal) : (_lastStatus.TimeScale.ToString("F1", CultureInfo.InvariantCulture) + "x"));
 
             _metricUnits.SetData(
-                _lastStatus.InBattle ? (_lastStatus.Plants + " 植 · " + _lastStatus.Zombies + " 僵") : "待命中",
+                _lastStatus.InBattle
+                    ? (zombieSide ? (_lastStatus.Zombies + " 僵 · " + _lastStatus.Plants + " 植") : (_lastStatus.Plants + " 植 · " + _lastStatus.Zombies + " 僵"))
+                    : "待命中",
                 _lastStatus.Fps > 0 ? (_lastStatus.Fps + " FPS") : "");
 
             if (!_initializedInputsFromGame)

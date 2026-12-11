@@ -16,7 +16,8 @@ namespace PvzTrainerGui
         public static readonly Color BgCard        = Color.FromArgb(23, 28, 26);   // #171C1A
         public static readonly Color BgCardHover   = Color.FromArgb(29, 35, 32);   // #1D2320
         public static readonly Color BgInput       = Color.FromArgb(16, 20, 18);   // #101412
-        public static readonly Color BgNavActive   = Color.FromArgb(25, 36, 30);   // #19241E
+        public static Color BgNavActive            = Color.FromArgb(25, 36, 30);   // #19241E
+        public static Color NavActiveBorder        = Color.FromArgb(40, 68, 52);
 
         public static readonly Color BorderOuter   = Color.FromArgb(46, 56, 51);   // #2E3833
         public static readonly Color BorderHair    = Color.FromArgb(34, 41, 38);   // #222926
@@ -24,12 +25,19 @@ namespace PvzTrainerGui
         public static readonly Color BorderHighlight = Color.FromArgb(50, 61, 56); // subtle top edge
         public static readonly Color BorderInput   = Color.FromArgb(49, 60, 55);   // #313C37
 
-        public static readonly Color Accent        = Color.FromArgb(88, 168, 122); // #58A87A Sage
-        public static readonly Color AccentHover   = Color.FromArgb(104, 184, 138);// #68B88A
-        public static readonly Color AccentPressed = Color.FromArgb(72, 146, 104);
-        public static readonly Color AccentSoft    = Color.FromArgb(25, 44, 34);   // #192C22
-        public static readonly Color AccentBorder  = Color.FromArgb(52, 92, 69);   // #345C45
-        public static readonly Color AccentText    = Color.FromArgb(148, 220, 178);// #94DCB2
+        // Brand logo keeps signature botanical emerald
+        public static readonly Color BrandAccent   = Color.FromArgb(88, 168, 122);
+        public static readonly Color BrandSoft     = Color.FromArgb(25, 44, 34);
+        public static readonly Color BrandBorder   = Color.FromArgb(52, 92, 69);
+
+        // Dynamic camp accent (Botanical Sage for Plant/Normal, Obsidian Violet for Zombie)
+        public static Color Accent                 = Color.FromArgb(88, 168, 122); // #58A87A Sage
+        public static Color AccentHover            = Color.FromArgb(104, 184, 138);// #68B88A
+        public static Color AccentPressed          = Color.FromArgb(72, 146, 104);
+        public static Color AccentSoft             = Color.FromArgb(25, 44, 34);   // #192C22
+        public static Color AccentSoftHover        = Color.FromArgb(32, 58, 44);
+        public static Color AccentBorder           = Color.FromArgb(52, 92, 69);   // #345C45
+        public static Color AccentText             = Color.FromArgb(148, 220, 178);// #94DCB2
 
         public static readonly Color Gold          = Color.FromArgb(219, 170, 78); // #DBAA4E Sun Amber
         public static readonly Color SandGold      = Color.FromArgb(196, 178, 128);// #C4B280 Coin Sand
@@ -43,11 +51,46 @@ namespace PvzTrainerGui
         public static readonly Color TextPrimary   = Color.FromArgb(236, 240, 238);// #ECF0EE
         public static readonly Color TextSecondary = Color.FromArgb(152, 164, 158);// #98A49E
         public static readonly Color TextMuted     = Color.FromArgb(102, 115, 109);// #66736D
-        public static readonly Color TextOnAccent  = Color.FromArgb(12, 20, 16);   // #0C1410
+        public static Color TextOnAccent           = Color.FromArgb(12, 20, 16);   // #0C1410
 
         public static readonly Color SwitchOffTrack  = Color.FromArgb(42, 51, 47);
         public static readonly Color SwitchOffBorder = Color.FromArgb(56, 68, 63);
         public static readonly Color SwitchThumb     = Color.FromArgb(238, 243, 240);
+
+        public static bool IsZombieTheme { get; private set; }
+
+        public static void SetZombieTheme(bool zombie)
+        {
+            IsZombieTheme = zombie;
+            if (zombie)
+            {
+                // Obsidian Violet — deep regal purple for "I, Zombie" camp
+                Accent          = Color.FromArgb(158, 110, 236); // #9E6EEC
+                AccentHover     = Color.FromArgb(176, 130, 248);
+                AccentPressed   = Color.FromArgb(136, 90, 212);
+                AccentSoft      = Color.FromArgb(38, 26, 58);    // #261A3A
+                AccentSoftHover = Color.FromArgb(50, 35, 76);
+                AccentBorder    = Color.FromArgb(96, 66, 148);   // #604294
+                AccentText      = Color.FromArgb(214, 186, 255); // #D6BAFF
+                TextOnAccent    = Color.FromArgb(248, 244, 255);
+                BgNavActive     = Color.FromArgb(35, 24, 54);    // #231836
+                NavActiveBorder = Color.FromArgb(88, 60, 134);
+            }
+            else
+            {
+                // Botanical Sage — default plant camp
+                Accent          = Color.FromArgb(88, 168, 122);
+                AccentHover     = Color.FromArgb(104, 184, 138);
+                AccentPressed   = Color.FromArgb(72, 146, 104);
+                AccentSoft      = Color.FromArgb(25, 44, 34);
+                AccentSoftHover = Color.FromArgb(32, 58, 44);
+                AccentBorder    = Color.FromArgb(52, 92, 69);
+                AccentText      = Color.FromArgb(148, 220, 178);
+                TextOnAccent    = Color.FromArgb(12, 20, 16);
+                BgNavActive     = Color.FromArgb(25, 36, 30);
+                NavActiveBorder = Color.FromArgb(40, 68, 52);
+            }
+        }
     }
 
     internal static class Fonts
@@ -231,7 +274,7 @@ namespace PvzTrainerGui
             {
                 if (Active)
                 {
-                    bg = _hover ? Color.FromArgb(32, 56, 43) : Palette.AccentSoft;
+                    bg = _hover ? Palette.AccentSoftHover : Palette.AccentSoft;
                     border = Palette.AccentBorder;
                     fg = Palette.AccentText;
                 }
@@ -265,7 +308,7 @@ namespace PvzTrainerGui
             }
             else if (Tone == ButtonTone.SoftAccent)
             {
-                bg = _pressed ? Palette.BgInput : (_hover ? Color.FromArgb(32, 58, 44) : Palette.AccentSoft);
+                bg = _pressed ? Palette.BgInput : (_hover ? Palette.AccentSoftHover : Palette.AccentSoft);
                 border = Palette.AccentBorder;
                 fg = Palette.AccentText;
             }
@@ -430,7 +473,7 @@ namespace PvzTrainerGui
                 if (Selected)
                 {
                     using (var path = DrawUtil.RoundedRect(rect, (int)Math.Round(6 * s)))
-                    using (var p = new Pen(Color.FromArgb(40, 68, 52), 1f))
+                    using (var p = new Pen(Palette.NavActiveBorder, 1f))
                     {
                         g.DrawPath(p, path);
                     }
@@ -691,6 +734,7 @@ namespace PvzTrainerGui
         public string SubText { get; set; }
         public Color AccentColor { get; set; }
         public Color StripeColor { get; set; }
+        public bool Highlighted { get; set; }
 
         public MetricCard()
         {
@@ -720,17 +764,22 @@ namespace PvzTrainerGui
 
             int rad = (int)Math.Round(7 * s);
             var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color cardFill = Highlighted ? Palette.AccentSoft : Palette.BgCard;
+            Color cardBorder = Highlighted ? Palette.AccentBorder : Palette.BorderCard;
             using (var path = DrawUtil.RoundedRect(rect, rad))
-            using (var b = new SolidBrush(Palette.BgCard))
-            using (var p = new Pen(Palette.BorderCard, 1f))
+            using (var b = new SolidBrush(cardFill))
+            using (var p = new Pen(cardBorder, 1f))
             {
                 g.FillPath(b, path);
                 g.DrawPath(p, path);
             }
 
-            using (var hi = new Pen(Palette.BorderHighlight, 1f))
+            if (!Highlighted)
             {
-                g.DrawLine(hi, rad, 1, Width - rad - 1, 1);
+                using (var hi = new Pen(Palette.BorderHighlight, 1f))
+                {
+                    g.DrawLine(hi, rad, 1, Width - rad - 1, 1);
+                }
             }
 
             // Subtle left semantic stripe
@@ -1180,8 +1229,8 @@ namespace PvzTrainerGui
 
             var rect = new Rectangle(0, 0, Width - 1, Height - 1);
             using (var bgPath = DrawUtil.RoundedRect(rect, (int)Math.Round(6 * s)))
-            using (var bg = new SolidBrush(Palette.AccentSoft))
-            using (var bd = new Pen(Palette.AccentBorder, 1f))
+            using (var bg = new SolidBrush(Palette.BrandSoft))
+            using (var bd = new Pen(Palette.BrandBorder, 1f))
             {
                 g.FillPath(bg, bgPath);
                 g.DrawPath(bd, bgPath);
@@ -1192,7 +1241,7 @@ namespace PvzTrainerGui
             {
                 leaf.AddBezier(0.27f * w, 0.73f * h, 0.27f * w, 0.38f * h, 0.50f * w, 0.23f * h, 0.73f * w, 0.23f * h);
                 leaf.AddBezier(0.73f * w, 0.23f * h, 0.73f * w, 0.54f * h, 0.54f * w, 0.73f * h, 0.27f * w, 0.73f * h);
-                using (var fill = new SolidBrush(Palette.Accent))
+                using (var fill = new SolidBrush(Palette.BrandAccent))
                 {
                     g.FillPath(fill, leaf);
                 }
