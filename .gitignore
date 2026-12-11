@@ -1,0 +1,14 @@
+# Build artifacts (published via GitHub Releases instead of tracking raw binaries)
+dist/
+bridge/build/
+gui/app.ico
+*.tmp
+*.user
+*.suo
+.vs/
+bin/
+obj/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
