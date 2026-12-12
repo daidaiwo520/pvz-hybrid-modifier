@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -13,6 +14,7 @@ namespace PvzTrainerGui
     {
         public bool FileInstalled;
         public bool Enabled;
+        public bool NeedsUpdate;
         public string ModsDir;
         public string PmodPath;
     }
@@ -31,6 +33,7 @@ namespace PvzTrainerGui
         public const string ModId = "pvzhe.trainer.bridge";
         public const string PmodFileName = "pvzhe_trainer_bridge.pmod";
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static string _cachedEmbeddedHash;
 
         public static string AppDataRoot
         {
@@ -68,14 +71,68 @@ namespace PvzTrainerGui
             List<string> enabledIds, preferred;
             ReadSelection(out enabledIds, out preferred);
             bool isEnabled = enabledIds.Exists(id => string.Equals(id, ModId, StringComparison.OrdinalIgnoreCase));
+            bool needsUpdate = fileExists && IsInstalledPmodOutdated();
 
             return new ModInstallState
             {
                 FileInstalled = fileExists,
                 Enabled = isEnabled,
+                NeedsUpdate = needsUpdate,
                 ModsDir = ModsDir,
                 PmodPath = PmodPath
             };
+        }
+
+        private static bool IsInstalledPmodOutdated()
+        {
+            try
+            {
+                string embeddedHash = GetEmbeddedPmodHash();
+                if (string.IsNullOrEmpty(embeddedHash)) return false;
+                if (!File.Exists(PmodPath)) return true;
+                string installedHash = ComputeFileSha256(PmodPath);
+                return !string.Equals(embeddedHash, installedHash, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("ModInstaller.IsInstalledPmodOutdated", ex);
+                return false;
+            }
+        }
+
+        private static string GetEmbeddedPmodHash()
+        {
+            if (_cachedEmbeddedHash != null) return _cachedEmbeddedHash;
+            byte[] bytes = LoadEmbeddedPmod();
+            if (bytes == null || bytes.Length == 0)
+            {
+                _cachedEmbeddedHash = "";
+                return "";
+            }
+            using (var sha = SHA256.Create())
+            {
+                _cachedEmbeddedHash = BytesToHex(sha.ComputeHash(bytes));
+                return _cachedEmbeddedHash;
+            }
+        }
+
+        private static string ComputeFileSha256(string path)
+        {
+            using (var fs = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+            {
+                return BytesToHex(sha.ComputeHash(fs));
+            }
+        }
+
+        private static string BytesToHex(byte[] bytes)
+        {
+            var sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                sb.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
         }
 
         public static string InstallAndEnable()
@@ -90,8 +147,7 @@ namespace PvzTrainerGui
 
             string tmp = PmodPath + ".tmp";
             File.WriteAllBytes(tmp, pmodBytes);
-            if (File.Exists(PmodPath)) File.Delete(PmodPath);
-            File.Move(tmp, PmodPath);
+            TrainerLog.SafeReplaceFile(tmp, PmodPath);
 
             SetEnabled(true);
             return "桥接模组已安装并启用，启动或重启游戏后自动生效";
@@ -191,8 +247,9 @@ namespace PvzTrainerGui
                     ReadStringList(dict, "preferredOrder", preferredOrder);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                TrainerLog.Error("ModInstaller.ReadSelection", ex);
             }
         }
 
@@ -220,8 +277,7 @@ namespace PvzTrainerGui
 
             string tmp = EnabledStatePath + ".tmp";
             File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            if (File.Exists(EnabledStatePath)) File.Delete(EnabledStatePath);
-            File.Move(tmp, EnabledStatePath);
+            TrainerLog.SafeReplaceFile(tmp, EnabledStatePath);
         }
 
         private static string FormatStringArray(List<string> list)
@@ -232,10 +288,52 @@ namespace PvzTrainerGui
             for (int i = 0; i < list.Count; i++)
             {
                 if (i > 0) sb.Append(", ");
-                sb.Append('"').Append(list[i].Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+                sb.Append('"').Append(TrainerLog.EscapeJsonString(list[i])).Append('"');
             }
             sb.Append(']');
             return sb.ToString();
+        }
+
+        public static bool IsGameRunning(string configuredExePath)
+        {
+            string expectedName = "";
+            if (!string.IsNullOrWhiteSpace(configuredExePath))
+            {
+                try { expectedName = Path.GetFileNameWithoutExtension(configuredExePath); } catch { }
+            }
+
+            try
+            {
+                int selfPid = Process.GetCurrentProcess().Id;
+                Process[] procs = Process.GetProcesses();
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    Process p = procs[i];
+                    try
+                    {
+                        if (p.Id == selfPid) continue;
+                        string name = p.ProcessName ?? "";
+                        if (name.IndexOf("修改器", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        if (name.IndexOf("PVZHE_Trainer", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        if ((!string.IsNullOrEmpty(expectedName) && string.Equals(name, expectedName, StringComparison.OrdinalIgnoreCase))
+                            || name.IndexOf("植物大战僵尸杂交版", StringComparison.OrdinalIgnoreCase) >= 0
+                            || name.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            return true;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("ModInstaller.IsGameRunning", ex);
+            }
+            return false;
         }
 
         public static string DetectGameExe()
@@ -254,6 +352,31 @@ namespace PvzTrainerGui
                         || name.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         return exe;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("ModInstaller.DetectGameExe", ex);
+            }
+            return "";
+        }
+
+        public static string DetectLastGameRenderingDriver()
+        {
+            try
+            {
+                string logPath = Path.Combine(AppDataRoot, "logs", "godot.log");
+                if (!File.Exists(logPath)) return "";
+                using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    for (int i = 0; i < 12; i++)
+                    {
+                        string line = sr.ReadLine();
+                        if (line == null) break;
+                        string norm = TrainerSettings.NormalizeRendererDriver(line);
+                        if (!string.IsNullOrEmpty(norm)) return norm;
                     }
                 }
             }
@@ -400,7 +523,7 @@ namespace PvzTrainerGui
             }
         }
 
-        public static string RestoreLatestSaveBackup()
+        public static string RestoreLatestSaveBackup(string configuredExePath = "")
         {
             var latest = GetLatestSaveBackup();
             if (latest == null)
@@ -408,29 +531,79 @@ namespace PvzTrainerGui
                 throw new FileNotFoundException("尚无存档备份，请先点击「一键备份存档」");
             }
 
-            Directory.CreateDirectory(AppDataRoot);
-            string srcCsharp = Path.Combine(latest.FolderPath, "Csharp");
-            if (Directory.Exists(srcCsharp))
+            if (IsGameRunning(configuredExePath))
             {
+                throw new InvalidOperationException("检测到游戏正在运行，请先关闭游戏后再恢复存档以防损坏");
+            }
+
+            Directory.CreateDirectory(AppDataRoot);
+            string rollbackDir = Path.Combine(SaveBackupsDir, "_rollback_" + DateTime.Now.ToString("yyyyMMdd_HHmmssfff", CultureInfo.InvariantCulture));
+            bool hasRollback = false;
+
+            try
+            {
+                // Stage rollback copy of current save before mutating anything
+                Directory.CreateDirectory(rollbackDir);
                 if (Directory.Exists(SaveDir))
                 {
-                    CleanSaveDirFiltered(SaveDir);
+                    CopySaveDirFiltered(SaveDir, Path.Combine(rollbackDir, "Csharp"), true);
                 }
-                CopySaveDirFiltered(srcCsharp, SaveDir, false);
-            }
+                string curSaveRes = Path.Combine(AppDataRoot, "save.res");
+                if (File.Exists(curSaveRes)) File.Copy(curSaveRes, Path.Combine(rollbackDir, "save.res"), true);
+                string curConfigRes = Path.Combine(AppDataRoot, "config.res");
+                if (File.Exists(curConfigRes)) File.Copy(curConfigRes, Path.Combine(rollbackDir, "config.res"), true);
+                hasRollback = true;
 
-            string srcSaveRes = Path.Combine(latest.FolderPath, "save.res");
-            if (File.Exists(srcSaveRes))
-            {
-                File.Copy(srcSaveRes, Path.Combine(AppDataRoot, "save.res"), true);
-            }
-            string srcConfigRes = Path.Combine(latest.FolderPath, "config.res");
-            if (File.Exists(srcConfigRes))
-            {
-                File.Copy(srcConfigRes, Path.Combine(AppDataRoot, "config.res"), true);
-            }
+                string srcCsharp = Path.Combine(latest.FolderPath, "Csharp");
+                if (Directory.Exists(srcCsharp))
+                {
+                    if (Directory.Exists(SaveDir))
+                    {
+                        CleanSaveDirFiltered(SaveDir);
+                    }
+                    CopySaveDirFiltered(srcCsharp, SaveDir, false);
+                }
 
-            return "已恢复至 " + latest.FullTime + " 的存档备份，重启游戏后生效";
+                string srcSaveRes = Path.Combine(latest.FolderPath, "save.res");
+                if (File.Exists(srcSaveRes))
+                {
+                    File.Copy(srcSaveRes, curSaveRes, true);
+                }
+                string srcConfigRes = Path.Combine(latest.FolderPath, "config.res");
+                if (File.Exists(srcConfigRes))
+                {
+                    File.Copy(srcConfigRes, curConfigRes, true);
+                }
+
+                try { Directory.Delete(rollbackDir, true); } catch { }
+                return "已恢复至 " + latest.FullTime + " 的存档备份，重启游戏后生效";
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("ModInstaller.RestoreLatestSaveBackup", ex);
+                if (hasRollback && Directory.Exists(rollbackDir))
+                {
+                    try
+                    {
+                        string rbCsharp = Path.Combine(rollbackDir, "Csharp");
+                        if (Directory.Exists(rbCsharp))
+                        {
+                            if (Directory.Exists(SaveDir)) CleanSaveDirFiltered(SaveDir);
+                            CopySaveDirFiltered(rbCsharp, SaveDir, false);
+                        }
+                        string rbSave = Path.Combine(rollbackDir, "save.res");
+                        if (File.Exists(rbSave)) File.Copy(rbSave, Path.Combine(AppDataRoot, "save.res"), true);
+                        string rbConfig = Path.Combine(rollbackDir, "config.res");
+                        if (File.Exists(rbConfig)) File.Copy(rbConfig, Path.Combine(AppDataRoot, "config.res"), true);
+                        Directory.Delete(rollbackDir, true);
+                    }
+                    catch (Exception rbEx)
+                    {
+                        TrainerLog.Error("ModInstaller.RestoreRollback", rbEx);
+                    }
+                }
+                throw;
+            }
         }
 
         private static bool TryParseBackupTimestamp(string folderName, out DateTime dt)

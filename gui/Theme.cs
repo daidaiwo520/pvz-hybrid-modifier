@@ -102,6 +102,17 @@ namespace PvzTrainerGui
         public static readonly Font Caption   = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular);
         public static readonly Font MetricVal = new Font("Segoe UI Semibold", 13f, FontStyle.Regular);
         public static readonly Font Mono      = new Font("Consolas", 9.5f, FontStyle.Regular);
+
+        public static void DisposeAll()
+        {
+            try { Title.Dispose(); } catch { }
+            try { Section.Dispose(); } catch { }
+            try { Body.Dispose(); } catch { }
+            try { BodyBold.Dispose(); } catch { }
+            try { Caption.Dispose(); } catch { }
+            try { MetricVal.Dispose(); } catch { }
+            try { Mono.Dispose(); } catch { }
+        }
     }
 
     internal static class NativeWin
@@ -111,6 +122,7 @@ namespace PvzTrainerGui
         public const int WS_MINIMIZEBOX = 0x00020000;
         public const int CS_DROPSHADOW = 0x00020000;
         public const int WM_HOTKEY = 0x0312;
+        public const int WM_DPICHANGED = 0x02E0;
         public const uint MOD_NOREPEAT = 0x4000;
 
         [DllImport("user32.dll")]
@@ -124,6 +136,68 @@ namespace PvzTrainerGui
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        private const int SW_RESTORE = 9;
+
+        public static void FocusGameWindow(string gameExePath)
+        {
+            try
+            {
+                string targetProcName = "";
+                if (!string.IsNullOrWhiteSpace(gameExePath))
+                {
+                    try { targetProcName = System.IO.Path.GetFileNameWithoutExtension(gameExePath); } catch { }
+                }
+
+                var procs = System.Diagnostics.Process.GetProcesses();
+                IntPtr bestHwnd = IntPtr.Zero;
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    var p = procs[i];
+                    try
+                    {
+                        if (p.MainWindowHandle == IntPtr.Zero) continue;
+                        string pname = p.ProcessName ?? "";
+                        string title = p.MainWindowTitle ?? "";
+                        bool matchName = !string.IsNullOrEmpty(targetProcName)
+                            && string.Equals(pname, targetProcName, StringComparison.OrdinalIgnoreCase);
+                        bool matchHeuristic = pname.IndexOf("植物大战僵尸", StringComparison.OrdinalIgnoreCase) >= 0
+                            || pname.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0
+                            || title.IndexOf("植物大战僵尸", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (matchName)
+                        {
+                            bestHwnd = p.MainWindowHandle;
+                            break;
+                        }
+                        if (matchHeuristic && bestHwnd == IntPtr.Zero)
+                        {
+                            bestHwnd = p.MainWindowHandle;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+
+                if (bestHwnd != IntPtr.Zero)
+                {
+                    if (IsIconic(bestHwnd)) ShowWindow(bestHwnd, SW_RESTORE);
+                    SetForegroundWindow(bestHwnd);
+                }
+            }
+            catch { }
+        }
 
         public static void BeginWindowDrag(Form form)
         {
@@ -244,12 +318,25 @@ namespace PvzTrainerGui
         {
             Tone = ButtonTone.Neutral;
             CornerRadius = 6;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             Cursor = Cursors.Hand;
             Font = Fonts.Body;
             Size = new Size(92, 30);
         }
 
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                e.Handled = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); } base.OnMouseDown(e); }
@@ -332,9 +419,10 @@ namespace PvzTrainerGui
                 {
                     using (var b = new SolidBrush(bg)) g.FillPath(b, path);
                 }
-                if (border != Color.Transparent)
+                Color finalBorder = (Focused && Enabled) ? Palette.Accent : border;
+                if (finalBorder != Color.Transparent)
                 {
-                    using (var p = new Pen(border, 1f)) g.DrawPath(p, path);
+                    using (var p = new Pen(finalBorder, 1f)) g.DrawPath(p, path);
                 }
             }
 
@@ -432,6 +520,7 @@ namespace PvzTrainerGui
         Resources,
         Combat,
         Speed,
+        Garden,
         Unlocks,
         Setup
     }
@@ -445,10 +534,21 @@ namespace PvzTrainerGui
 
         public NavButton()
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             Cursor = Cursors.Hand;
             Font = Fonts.Body;
             Size = new Size(136, 36);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                e.Handled = true;
+                OnClick(EventArgs.Empty);
+            }
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -582,6 +682,13 @@ namespace PvzTrainerGui
                         });
                         break;
 
+                    case NavIconKind.Garden:
+                        // Minimalist leaf / sprout icon
+                        g.DrawArc(pen, cx - r * 0.85f, cy - r * 0.85f, r * 1.7f, r * 1.7f, 180f, 120f);
+                        g.DrawLine(pen, cx - r * 0.6f, cy + r * 0.65f, cx + r * 0.65f, cy - r * 0.6f);
+                        g.DrawEllipse(pen, cx - r * 0.35f, cy - r * 0.35f, r * 0.7f, r * 0.7f);
+                        break;
+
                     case NavIconKind.Unlocks:
                         // Minimalist 2x2 collection grid
                         float box = r * 0.72f;
@@ -634,9 +741,23 @@ namespace PvzTrainerGui
 
         public StaticToggleRow()
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             Cursor = Cursors.Hand;
             Size = new Size(292, 52);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                e.Handled = true;
+                bool next = !_checked;
+                _checked = next;
+                Invalidate();
+                if (Toggled != null) Toggled(this, next);
+            }
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -808,6 +929,7 @@ namespace PvzTrainerGui
     {
         public TextBox Inner { get; private set; }
         private bool _focused;
+        private float _dpiScale = 1f;
 
         public FlatTextBox()
         {
@@ -848,12 +970,7 @@ namespace PvzTrainerGui
         private void PositionInner()
         {
             if (Inner == null) return;
-            float s = 1f;
-            try
-            {
-                using (var g = CreateGraphics()) s = g.DpiX / 96f;
-            }
-            catch { }
+            float s = _dpiScale > 0.5f ? _dpiScale : 1f;
             int padX = (int)Math.Round(9 * s);
             int innerH = Inner.PreferredHeight;
             int y = Math.Max(2, (Height - innerH) / 2);
@@ -870,6 +987,11 @@ namespace PvzTrainerGui
         {
             var g = e.Graphics;
             float s = g.DpiX / 96f;
+            if (Math.Abs(_dpiScale - s) > 0.01f)
+            {
+                _dpiScale = s;
+                PositionInner();
+            }
             g.Clear(Parent != null ? Parent.BackColor : Palette.BgCard);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var rect = new Rectangle(0, 0, Width - 1, Height - 1);
@@ -920,10 +1042,33 @@ namespace PvzTrainerGui
 
         public SegmentedControl()
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             Cursor = Cursors.Hand;
             Font = Fonts.Body;
             Size = new Size(340, 30);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Left || keyData == Keys.Right) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_items.Length == 0) return;
+            if (e.KeyCode == Keys.Left && _selectedIndex > 0)
+            {
+                e.Handled = true;
+                SelectedIndex = _selectedIndex - 1;
+            }
+            else if (e.KeyCode == Keys.Right && _selectedIndex < _items.Length - 1)
+            {
+                e.Handled = true;
+                SelectedIndex = _selectedIndex + 1;
+            }
         }
 
         private int HitIndex(int x)
@@ -1027,6 +1172,7 @@ namespace PvzTrainerGui
         private double _value = 1.5;
         private bool _dragging;
         private bool _hover;
+        private float _dpiScale = 1f;
 
         public double Value
         {
@@ -1050,23 +1196,40 @@ namespace PvzTrainerGui
             Minimum = 1.0;
             Maximum = 8.0;
             Step = 0.1;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             Cursor = Cursors.Hand;
             Size = new Size(500, 26);
         }
 
-        private float GetDpiScale()
+        protected override bool IsInputKey(Keys keyData)
         {
-            try
+            if (keyData == Keys.Left || keyData == Keys.Right) return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right)
             {
-                using (var g = CreateGraphics()) return g.DpiX / 96f;
+                e.Handled = true;
+                double delta = e.KeyCode == Keys.Right ? Step : -Step;
+                double next = Math.Max(Minimum, Math.Min(Maximum, Math.Round((_value + delta) / Step) * Step));
+                if (Math.Abs(_value - next) > 0.001)
+                {
+                    _value = next;
+                    Invalidate();
+                    if (ValueChanged != null) ValueChanged(_value);
+                    if (ValueCommitted != null) ValueCommitted(_value);
+                }
             }
-            catch { return 1f; }
         }
 
         private void UpdateFromX(int x)
         {
-            int pad = (int)Math.Round(10 * GetDpiScale());
+            float s = _dpiScale > 0.5f ? _dpiScale : 1f;
+            int pad = (int)Math.Round(10 * s);
             int span = Math.Max(1, Width - pad * 2);
             double ratio = Math.Max(0.0, Math.Min(1.0, (double)(x - pad) / span));
             double raw = Minimum + ratio * (Maximum - Minimum);
@@ -1113,6 +1276,7 @@ namespace PvzTrainerGui
         {
             var g = e.Graphics;
             float s = g.DpiX / 96f;
+            _dpiScale = s;
             g.Clear(Parent != null ? Parent.BackColor : Palette.BgCard);
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
@@ -1249,85 +1413,6 @@ namespace PvzTrainerGui
             using (var vein = new Pen(Palette.BgHeader, 1.3f * s))
             {
                 g.DrawLine(vein, 0.31f * w, 0.69f * h, 0.62f * w, 0.38f * h);
-            }
-        }
-    }
-
-    internal sealed class TagChipStrip : Control
-    {
-        private string[] _tags = new string[0];
-        private bool _accentFirst;
-
-        public TagChipStrip()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Size = new Size(596, 22);
-        }
-
-        public void SetTags(string[] tags, bool accentFirst)
-        {
-            tags = tags ?? new string[0];
-            bool same = _accentFirst == accentFirst && _tags.Length == tags.Length;
-            if (same)
-            {
-                for (int i = 0; i < tags.Length; i++)
-                {
-                    if (_tags[i] != tags[i]) { same = false; break; }
-                }
-            }
-            if (same) return;
-            _tags = tags;
-            _accentFirst = accentFirst;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            float s = g.DpiX / 96f;
-            g.Clear(Parent != null ? Parent.BackColor : Palette.BgCard);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-            if (_tags.Length == 0) return;
-
-            int x = 0;
-            int h = Height - 1;
-            int padX = (int)Math.Round(9 * s);
-            int gap = (int)Math.Round(6 * s);
-            int radius = Math.Max(4, (int)Math.Round(5 * s));
-
-            for (int i = 0; i < _tags.Length; i++)
-            {
-                string tag = _tags[i];
-                if (string.IsNullOrEmpty(tag)) continue;
-                var sz = TextRenderer.MeasureText(g, tag, Fonts.Caption, new Size(int.MaxValue, h), TextFormatFlags.NoPadding);
-                int w = sz.Width + padX * 2;
-                if (x + w > Width - 1) break;
-
-                bool highlight = _accentFirst && i == 0;
-                Color bg = highlight ? Palette.AccentSoft : Palette.BgInput;
-                Color bd = highlight ? Palette.AccentBorder : Palette.BorderCard;
-                Color fg = highlight ? Palette.AccentText : Palette.TextSecondary;
-
-                var rect = new Rectangle(x, 0, w, h);
-                using (var path = DrawUtil.RoundedRect(rect, radius))
-                using (var fill = new SolidBrush(bg))
-                using (var pen = new Pen(bd, 1f))
-                {
-                    g.FillPath(fill, path);
-                    g.DrawPath(pen, path);
-                }
-
-                TextRenderer.DrawText(
-                    g,
-                    tag,
-                    Fonts.Caption,
-                    new Rectangle(x, 0, w, h),
-                    fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
-                x += w + gap;
             }
         }
     }

@@ -10,13 +10,15 @@ namespace PvzTrainerGui
 {
     internal sealed class MainForm : Form
     {
+        public const string WindowTitle = "植物大战僵尸杂交版 · 修改器";
+
         private readonly Dictionary<string, StaticToggleRow> _toggleControls =
             new Dictionary<string, StaticToggleRow>(StringComparer.OrdinalIgnoreCase);
 
         private readonly List<NavButton> _navButtons = new List<NavButton>();
         private readonly List<Panel> _pages = new List<Panel>();
 
-        private readonly float _dpi;
+        private float _dpi;
 
         private StatusBadge _statusBadge;
         private FlatButton _btnTopMost;
@@ -40,6 +42,11 @@ namespace PvzTrainerGui
         private FlatTextBox _txtTargetRound;
         private Label _lblSurvivalInfo;
 
+        // Extras & Garden page controls
+        private FlatTextBox _txtTreeHeight;
+        private ComboBox _cmbShovel;
+        private string _lastShovelListSig = "";
+
         // Smart Scene page controls
         private CardPanel _cardSmartToggles;
         private CardPanel _cardSmartActions;
@@ -48,9 +55,11 @@ namespace PvzTrainerGui
 
         private Label _lblModStatus;
         private Label _lblModPath;
+        private CardPanel _cardLaunch;
         private FlatTextBox _txtGameExe;
         private SegmentedControl _segRenderer;
         private FlatButton _btnSetupLaunch;
+        private string _lastAppliedShovel = "";
 
         // Preferences, Save Backup & Global Hotkeys
         private TrainerSettings _settings;
@@ -72,6 +81,9 @@ namespace PvzTrainerGui
         private Label _lblFooterMsg;
         private System.Windows.Forms.Timer _pollTimer;
         private int _requestInFlight;
+        private int _requestSeq;
+        private int _lastAppliedSeq;
+        private bool _bridgeVersionWarned;
         private bool _syncingUi;
         private bool _draggingAccelSlider;
         private GameStatus _lastStatus = new GameStatus();
@@ -106,7 +118,7 @@ namespace PvzTrainerGui
 
             SuspendLayout();
             AutoScaleMode = AutoScaleMode.None;
-            Text = "植物大战僵尸杂交版 · 修改器";
+            Text = WindowTitle;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = Sz(820, 600);
@@ -166,7 +178,44 @@ namespace PvzTrainerGui
                 HandleGlobalHotkey(m.WParam.ToInt32());
                 return;
             }
+            if (m.Msg == NativeWin.WM_DPICHANGED)
+            {
+                int newDpiX = m.WParam.ToInt32() & 0xFFFF;
+                float nextDpi = newDpiX / 96f;
+                if (nextDpi >= 0.75f && nextDpi <= 4.0f && Math.Abs(nextDpi - _dpi) > 0.01f)
+                {
+                    float factor = nextDpi / _dpi;
+                    _dpi = nextDpi;
+                    SuspendLayout();
+                    ClientSize = Sz(820, 600);
+                    ScaleControlTree(this, factor);
+                    if (Controls.Count > 0)
+                    {
+                        Controls[0].Bounds = new Rectangle(1, 1, ClientSize.Width - 2, ClientSize.Height - 2);
+                    }
+                    ResumeLayout(true);
+                    Invalidate(true);
+                }
+                return;
+            }
             base.WndProc(ref m);
+        }
+
+        private static void ScaleControlTree(Control parent, float factor)
+        {
+            for (int i = 0; i < parent.Controls.Count; i++)
+            {
+                Control c = parent.Controls[i];
+                c.Bounds = new Rectangle(
+                    (int)Math.Round(c.Left * factor),
+                    (int)Math.Round(c.Top * factor),
+                    (int)Math.Round(c.Width * factor),
+                    (int)Math.Round(c.Height * factor));
+                if (c.Controls.Count > 0)
+                {
+                    ScaleControlTree(c, factor);
+                }
+            }
         }
 
         protected override void OnShown(EventArgs e)
@@ -188,7 +237,14 @@ namespace PvzTrainerGui
             }
             if (_smartNoPauseOn)
             {
-                try { BridgeClient.SetToggle("smartNoPause", false); } catch { }
+                try
+                {
+                    System.Threading.Tasks.Task.Factory.StartNew(() =>
+                    {
+                        try { BridgeClient.RunActionFast("trainer_detach", 0, 220); } catch { }
+                    }).Wait(250);
+                }
+                catch { }
             }
             if (_toolTip != null)
             {
@@ -224,8 +280,9 @@ namespace PvzTrainerGui
 
             if (_segRenderer != null)
             {
-                _segRenderer.SelectedIndex = _settings.RendererIndex;
+                _segRenderer.SelectedIndex = TrainerSettings.DriverToIndex(_settings.RendererDriver);
             }
+            RefreshRendererBadge("");
 
             if (_txtGameExe != null)
             {
@@ -248,7 +305,11 @@ namespace PvzTrainerGui
             _settings.TopMost = TopMost;
             _settings.SmartNoPause = _smartNoPauseOn;
             if (_accelSlider != null) _settings.AccelSpeed = _accelSlider.Value;
-            if (_segRenderer != null) _settings.RendererIndex = _segRenderer.SelectedIndex;
+            if (_segRenderer != null)
+            {
+                _settings.RendererIndex = _segRenderer.SelectedIndex;
+                _settings.RendererDriver = TrainerSettings.IndexToDriver(_segRenderer.SelectedIndex);
+            }
             if (_txtGameExe != null) _settings.GameExePath = _txtGameExe.InputText.Trim();
             _settings.HotkeysEnabled = _hotkeysEnabled;
             TrainerSettings.Save(_settings);
@@ -293,48 +354,34 @@ namespace PvzTrainerGui
             _hotkeysRegistered = false;
         }
 
-        private void ToggleByKey(string key)
+        private static bool IsZombieSide(GameStatus st)
         {
-            bool cur = false;
-            if (_lastStatus != null && _lastStatus.Toggles != null)
-            {
-                _lastStatus.Toggles.TryGetValue(key, out cur);
-            }
-            bool next = !cur;
-            RequestAsync(() => BridgeClient.SetToggle(key, next), true);
+            if (st == null || !st.InBattle) return false;
+            return HasTrait(st.Traits, "side_zombie")
+                || HasTrait(st.Traits, "feat_izm")
+                || HasTrait(st.Traits, "feat_izm2");
         }
 
         private void HandleGlobalHotkey(int id)
         {
             if (!_hotkeysEnabled) return;
-            if (_lastStatus == null || !_lastStatus.Connected)
+            if (WindowState != FormWindowState.Minimized && (_lastStatus == null || !_lastStatus.Connected))
             {
                 SetFooter("尚未连接到游戏，快捷键暂不可用");
                 return;
             }
-
-            bool zombieSide = _lastStatus.InBattle && (HasTrait(_lastStatus.Traits, "side_zombie") || HasTrait(_lastStatus.Traits, "feat_izm") || HasTrait(_lastStatus.Traits, "feat_izm2"));
+            int index = 0;
             switch (id)
             {
-                case HotkeyIdSun:
-                    ToggleByKey("sunMax");
-                    break;
-                case HotkeyIdCooldown:
-                    ToggleByKey("noCooldown");
-                    break;
-                case HotkeyIdInvincible:
-                    ToggleByKey(zombieSide ? "zombieInvincible" : "plantInvincible");
-                    break;
-                case HotkeyIdFire:
-                    ToggleByKey(zombieSide ? "zombieSpeed" : "unlimitedFire");
-                    break;
-                case HotkeyIdAddSun:
-                    AddDeltaSun(500);
-                    break;
-                case HotkeyIdClearEnemy:
-                    RequestAsync(() => BridgeClient.RunAction(zombieSide ? "kill_plants" : "kill_zombies"), true);
-                    break;
+                case HotkeyIdSun: index = 1; break;
+                case HotkeyIdCooldown: index = 2; break;
+                case HotkeyIdInvincible: index = 3; break;
+                case HotkeyIdFire: index = 4; break;
+                case HotkeyIdAddSun: index = 5; break;
+                case HotkeyIdClearEnemy: index = 6; break;
+                default: return;
             }
+            RequestAsync(() => BridgeClient.TriggerHotkey(index), true);
         }
 
         private void SyncPreferencesToGame()
@@ -346,7 +393,7 @@ namespace PvzTrainerGui
             if (!needNoPause && !needAccel) return;
 
             _applyingSavedPrefs = true;
-            ThreadPool.QueueUserWorkItem(_ =>
+            RequestAsync(() =>
             {
                 GameStatus latest = null;
                 try
@@ -360,23 +407,16 @@ namespace PvzTrainerGui
                         latest = BridgeClient.SetAccelSpeed(savedAccel);
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    TrainerLog.Error("MainForm.SyncPreferencesToGame", ex);
                 }
                 finally
                 {
                     _applyingSavedPrefs = false;
                 }
-
-                if (latest != null && !IsDisposed && IsHandleCreated)
-                {
-                    try
-                    {
-                        BeginInvoke((Action)(() => ApplyStatusToUi(latest, false)));
-                    }
-                    catch { }
-                }
-            });
+                return latest ?? BridgeClient.QueryStatus();
+            }, false, true);
         }
 
         private void BindDrag(Control ctrl)
@@ -481,7 +521,23 @@ namespace PvzTrainerGui
                 Tone = ButtonTone.Neutral,
                 Bounds = R(508, 11, 82, 30)
             };
-            btnReset.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("reset_all"), true);
+            btnReset.Click += (s, e) =>
+            {
+                if (_lastStatus == null || !_lastStatus.Connected)
+                {
+                    SetFooter("未连接到游戏，无需重置");
+                    return;
+                }
+                // Preserve TopMost and SmartNoPause user preferences; only reset in-game modifications
+                if (_accelSlider != null)
+                {
+                    _accelSlider.Value = 1.5;
+                    _lblAccelValue.Text = "1.5x";
+                    HighlightAccelPreset(1.5);
+                }
+                SaveSettings();
+                RequestAsync(() => BridgeClient.RunAction("reset_all"), true, true, true);
+            };
             header.Controls.Add(btnReset);
 
             _btnSmartNoPause = new FlatButton
@@ -507,7 +563,7 @@ namespace PvzTrainerGui
                 }
             };
             _toolTip = new ToolTip { InitialDelay = 300, AutoPopDelay = 6000 };
-            _toolTip.SetToolTip(_btnSmartNoPause, "开启后：切换到本修改器操作时游戏不暂停；切换到其他窗口仍自动暂停");
+            _toolTip.SetToolTip(_btnSmartNoPause, "开启后：切换到修改器操作时游戏不暂停；若游戏内开启「后台运行」则以其为准，再次点击此按钮将一并关闭");
             header.Controls.Add(_btnSmartNoPause);
 
             var btnMin = new WindowCaptionButton
@@ -594,8 +650,9 @@ namespace PvzTrainerGui
             AddNavItem(sidebar, 1, NavIconKind.Resources, "资源与卡牌");
             AddNavItem(sidebar, 2, NavIconKind.Combat, "战斗辅助");
             AddNavItem(sidebar, 3, NavIconKind.Speed, "波次与倍速");
-            AddNavItem(sidebar, 4, NavIconKind.Unlocks, "进度与解锁");
-            AddNavItem(sidebar, 5, NavIconKind.Setup, "模组与连接");
+            AddNavItem(sidebar, 4, NavIconKind.Garden, "拓展与花园");
+            AddNavItem(sidebar, 5, NavIconKind.Unlocks, "进度与解锁");
+            AddNavItem(sidebar, 6, NavIconKind.Setup, "模组与连接");
 
             // 4. Right Content Area
             var contentHost = new Panel
@@ -609,6 +666,7 @@ namespace PvzTrainerGui
             _pages.Add(BuildPageResources());
             _pages.Add(BuildPageCombat());
             _pages.Add(BuildPageWaveSpeed());
+            _pages.Add(BuildPageExtrasGarden());
             _pages.Add(BuildPageUnlocks());
             _pages.Add(BuildPageModSetup());
 
@@ -668,8 +726,8 @@ namespace PvzTrainerGui
                 _navButtons[i].Invalidate();
             }
             if (idx == 0 && (_lastStatus == null || !_lastStatus.Connected)) RefreshSmartPage(_lastStatus);
-            if (idx == 4) RefreshSaveBackupBadge();
-            if (idx == 5) RefreshModInstallView();
+            if (idx == 5) RefreshSaveBackupBadge();
+            if (idx == 6) RefreshModInstallView();
         }
 
         private FlatTextBox CreateFlatBox(string text, int x, int y, int w, int h)
@@ -735,6 +793,18 @@ namespace PvzTrainerGui
             return page;
         }
 
+        private static void ClearAndDisposeControls(Control parent)
+        {
+            if (parent == null || parent.Controls.Count == 0) return;
+            var old = new Control[parent.Controls.Count];
+            parent.Controls.CopyTo(old, 0);
+            parent.Controls.Clear();
+            for (int i = 0; i < old.Length; i++)
+            {
+                try { old[i].Dispose(); } catch { }
+            }
+        }
+
         private static bool HasTrait(List<string> traits, string key)
         {
             if (traits == null) return false;
@@ -781,7 +851,7 @@ namespace PvzTrainerGui
             }
             else if (st.InBattle)
             {
-                bool isZombieSide = HasTrait(traits, "side_zombie") || HasTrait(traits, "feat_izm") || HasTrait(traits, "feat_izm2");
+                bool isZombieSide = IsZombieSide(st);
                 bool isPickStage = HasTrait(traits, "stage_pick");
 
                 if (isPickStage)
@@ -822,7 +892,11 @@ namespace PvzTrainerGui
                     }
                     if (HasTrait(traits, "feat_gemmatch"))
                     {
-                        AddUniqueToggle(recToggles, seenT, "gemFree", "宝石迷阵免费", "填坑与刷新棋盘 0 阳光消耗");
+                        AddUniqueToggle(recToggles, seenT, "gemFree", "宝石迷阵全免费", "填坑、刷新与植物升级 0 阳光消耗");
+                    }
+                    if (HasTrait(traits, "feat_hammer"))
+                    {
+                        AddUniqueToggle(recToggles, seenT, "hammerFast", "锤子无冷却连锤", "解除锤子挥动锁定，可高速连续敲击");
                     }
 
                     if (isZombieSide)
@@ -912,6 +986,30 @@ namespace PvzTrainerGui
                         {
                             AddUniqueAction(recActions, seenA, "rain_spawn", "立即掉落卡牌", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("rain_spawn"), true));
                         }
+                        if (HasTrait(traits, "feat_lookstar"))
+                        {
+                            AddUniqueAction(recActions, seenA, "lookstar_finish", "观星一键补齐", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("lookstar_finish"), true));
+                        }
+                        if (HasTrait(traits, "feat_warningline"))
+                        {
+                            AddUniqueAction(recActions, seenA, "clear_warning_line", "移除警戒红线", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("clear_warning_line"), true));
+                        }
+                        if (HasTrait(traits, "feat_portal"))
+                        {
+                            AddUniqueAction(recActions, seenA, "portal_change_pos", "重随传送门", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("portal_change_pos"), true));
+                            AddUniqueAction(recActions, seenA, "portal_clear", "清除传送门", ButtonTone.Danger, () => RequestAsync(() => BridgeClient.RunAction("portal_clear"), true));
+                        }
+                        if (HasTrait(traits, "feat_gemmatch"))
+                        {
+                            AddUniqueAction(recActions, seenA, "gem_shuffle", "宝石一键洗牌", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("gem_shuffle"), true));
+                            AddUniqueAction(recActions, seenA, "gem_fill_hole", "宝石一键补坑", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("gem_fill_hole"), true));
+                            AddUniqueAction(recActions, seenA, "gem_complete", "达成消除目标", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("gem_complete"), true));
+                        }
+                        if (HasTrait(traits, "feat_slot"))
+                        {
+                            AddUniqueAction(recActions, seenA, "slot_spin", "老虎机开转", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("slot_spin"), true));
+                            AddUniqueAction(recActions, seenA, "slot_complete", "达成拉霸目标", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("slot_complete"), true));
+                        }
                         if (HasTrait(traits, "has_obstacles"))
                         {
                             AddUniqueAction(recActions, seenA, "clear_obstacles", "清理场地障碍", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("clear_obstacles"), true));
@@ -946,6 +1044,7 @@ namespace PvzTrainerGui
                 }
                 else if (HasTrait(traits, "scene_shop"))
                 {
+                    AddUniqueToggle(recToggles, seenT, "shopFree", "商店免费购物", "商店内全部商品 0 金币购买");
                     AddUniqueToggle(recToggles, seenT, "coinMax", "无限金币", "商店购买无上限");
                     AddUniqueAction(recActions, seenA, "add_coin", "+10 万金币", ButtonTone.Neutral, () => AddDeltaCoin(100000));
                     AddUniqueAction(recActions, seenA, "add_crystal", "+1000 钻石", ButtonTone.Neutral, () => AddDeltaCrystal(1000));
@@ -954,8 +1053,10 @@ namespace PvzTrainerGui
                 {
                     AddUniqueToggle(recToggles, seenT, "coinMax", "无限金币", "花园购买与培养无上限");
                     AddUniqueToggle(recToggles, seenT, "autoCollectCoin", "自动收集金币", "自动收取掉落金币与银币");
+                    AddUniqueAction(recActions, seenA, "garden_max_supplies", "满花园消耗品", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("garden_max_supplies"), true));
+                    AddUniqueAction(recActions, seenA, "garden_unlock_all", "解锁全花园升级", ButtonTone.SoftAccent, () => RequestAsync(() => BridgeClient.RunAction("garden_unlock_all"), true));
+                    AddUniqueAction(recActions, seenA, "garden_care_all", "全植物成熟并收币", ButtonTone.Neutral, () => RequestAsync(() => BridgeClient.RunAction("garden_care_all"), true));
                     AddUniqueAction(recActions, seenA, "add_coin", "+10 万金币", ButtonTone.Neutral, () => AddDeltaCoin(100000));
-                    AddUniqueAction(recActions, seenA, "add_crystal", "+1000 钻石", ButtonTone.Neutral, () => AddDeltaCrystal(1000));
                 }
                 else if (HasTrait(traits, "scene_levelchoose"))
                 {
@@ -982,16 +1083,18 @@ namespace PvzTrainerGui
             }
 
             bool modReady = false;
+            bool modNeedsUpdate = false;
             if (!connected)
             {
                 var ms = ModInstaller.GetState();
-                modReady = ms.FileInstalled && ms.Enabled;
+                modReady = ms.FileInstalled && ms.Enabled && !ms.NeedsUpdate;
+                modNeedsUpdate = ms.FileInstalled && ms.NeedsUpdate;
             }
-            bool smartZombieMode = connected && st.InBattle && (HasTrait(traits, "side_zombie") || HasTrait(traits, "feat_izm") || HasTrait(traits, "feat_izm2"));
+            bool smartZombieMode = connected && IsZombieSide(st);
 
             // Only rebuild Smart page controls when mode or matched items actually change (zero flicker / zero jump)
             var sigBuilder = new System.Text.StringBuilder(256);
-            sigBuilder.Append(connected ? (smartZombieMode ? "ON_Z|" : "ON_P|") : (modReady ? "OFF_READY|" : "OFF_NEED|"));
+            sigBuilder.Append(connected ? (smartZombieMode ? "ON_Z|" : "ON_P|") : (modReady ? "OFF_READY|" : (modNeedsUpdate ? "OFF_UPD|" : "OFF_NEED|")));
             for (int i = 0; i < recToggles.Count; i++) sigBuilder.Append(recToggles[i].Key).Append(':').Append(recToggles[i].Title).Append('|');
             sigBuilder.Append('#');
             for (int i = 0; i < recActions.Count; i++) sigBuilder.Append(recActions[i].Id).Append('|');
@@ -1002,17 +1105,17 @@ namespace PvzTrainerGui
                 _lastSmartSignature = sig;
 
                 _cardSmartToggles.SuspendLayout();
-                _cardSmartToggles.Controls.Clear();
+                ClearAndDisposeControls(_cardSmartToggles);
                 _smartToggleRows.Clear();
 
                 if (!connected)
                 {
                     _cardSmartToggles.HeaderText = "快速开始";
-                    _cardSmartToggles.HeaderBadge = modReady ? "模组已就绪" : "首次使用";
+                    _cardSmartToggles.HeaderBadge = modReady ? "模组已就绪" : (modNeedsUpdate ? "有新版桥接" : "首次使用");
 
                     var lblHero = new Label
                     {
-                        Text = modReady ? "游戏未运行" : "尚未安装桥接模组",
+                        Text = modReady ? "游戏未运行" : (modNeedsUpdate ? "检测到新版桥接模组" : "尚未安装桥接模组"),
                         Font = Fonts.Title,
                         ForeColor = Palette.TextPrimary,
                         BackColor = Color.Transparent,
@@ -1023,7 +1126,9 @@ namespace PvzTrainerGui
                     {
                         Text = modReady
                             ? "桥接模组已安装并启用，点击下方直接启动游戏"
-                            : "点击下方自动安装并启用桥接模组，默认以 OpenGL 渲染启动",
+                            : (modNeedsUpdate
+                                ? "点击下方将自动更新桥接模组并启动游戏"
+                                : "点击下方自动安装并启用桥接模组，默认按游戏原版 Vulkan 启动"),
                         Font = Fonts.Caption,
                         ForeColor = Palette.TextSecondary,
                         BackColor = Color.Transparent,
@@ -1032,7 +1137,7 @@ namespace PvzTrainerGui
                     };
                     var btnOneClick = new FlatButton
                     {
-                        Text = modReady ? "开启游戏" : "一键安装并启动",
+                        Text = modReady ? "开启游戏" : (modNeedsUpdate ? "更新模组并启动" : "一键安装并启动"),
                         Tone = ButtonTone.Primary,
                         Font = Fonts.BodyBold,
                         Bounds = R(204, 158, 220, 40)
@@ -1079,7 +1184,7 @@ namespace PvzTrainerGui
                 _cardSmartToggles.Invalidate();
 
                 _cardSmartActions.SuspendLayout();
-                _cardSmartActions.Controls.Clear();
+                ClearAndDisposeControls(_cardSmartActions);
                 _cardSmartActions.HeaderBadge = recActions.Count > 0 ? (recActions.Count + " 项") : "";
                 for (int i = 0; i < recActions.Count; i++)
                 {
@@ -1212,10 +1317,7 @@ namespace PvzTrainerGui
 
         private void AddDeltaSun(long delta)
         {
-            long cur = _lastStatus.Sun >= 0 ? _lastStatus.Sun : 0;
-            long next = cur + delta;
-            _txtSun.InputText = next.ToString(CultureInfo.InvariantCulture);
-            RequestAsync(() => BridgeClient.SetSun(next), true);
+            RequestAsync(() => BridgeClient.AddSun(delta), true);
         }
 
         private void ApplyCoin()
@@ -1227,10 +1329,7 @@ namespace PvzTrainerGui
 
         private void AddDeltaCoin(long delta)
         {
-            long cur = _lastStatus.Coin >= 0 ? _lastStatus.Coin : 0;
-            long next = cur + delta;
-            _txtCoin.InputText = next.ToString(CultureInfo.InvariantCulture);
-            RequestAsync(() => BridgeClient.SetCoin(next), true);
+            RequestAsync(() => BridgeClient.AddCoin(delta), true);
         }
 
         private void ApplyCrystal()
@@ -1242,58 +1341,71 @@ namespace PvzTrainerGui
 
         private void AddDeltaCrystal(int delta)
         {
-            int cur = _lastStatus.Crystal >= 0 ? _lastStatus.Crystal : 0;
-            int next = cur + delta;
-            _txtCrystal.InputText = next.ToString(CultureInfo.InvariantCulture);
-            RequestAsync(() => BridgeClient.SetCrystal(next), true);
+            RequestAsync(() => BridgeClient.AddCrystal(delta), true);
         }
 
         // ==================== PAGE 2: 战斗辅助 ====================
         private Panel BuildPageCombat()
         {
-            var page = new Panel { BackColor = Palette.BgWindow };
+            var page = new Panel { BackColor = Palette.BgWindow, AutoScroll = true };
 
             var cardSurvival = new CardPanel
             {
                 HeaderText = "生存与火力",
-                Bounds = R(16, 12, 628, 258)
+                Bounds = R(16, 12, 612, 310)
             };
             page.Controls.Add(cardSurvival);
 
-            AddToggle(cardSurvival, "plantInvincible", "植物无敌", "免疫啃咬与碾压（不影响自爆）", 16, 42, 48);
-            AddToggle(cardSurvival, "unlimitedFire", "无限火力", "全植物 6 倍攻速与射击频率", 320, 42, 48);
-            AddToggle(cardSurvival, "oneHitKill", "僵尸一击必杀", "任意攻击直接秒杀僵尸及护甲", 16, 96, 48);
-            AddToggle(cardSurvival, "noLose", "战斗不失败", "僵尸进屋或特殊条件均不判负", 320, 96, 48);
-            AddToggle(cardSurvival, "zombieInvincible", "僵尸无敌", "我是僵尸模式己方僵尸与靶子免伤", 16, 150, 48);
-            AddToggle(cardSurvival, "oneHitKillPlant", "植物一击必杀", "我是僵尸模式直接秒杀敌方植物", 320, 150, 48);
-            AddToggle(cardSurvival, "zombieSpeed", "僵尸狂暴加速", "我是僵尸模式己方僵尸 3 倍速", 16, 204, 48);
-            AddToggle(cardSurvival, "brainInvincible", "大脑无敌", "保护大脑免受伤害", 320, 204, 48);
+            AddToggle(cardSurvival, "plantInvincible", "植物无敌", "免疫啃咬与碾压（不影响自爆）", 16, 40, 48);
+            AddToggle(cardSurvival, "unlimitedFire", "无限火力", "全植物 6 倍攻速与射击频率", 312, 40, 48);
+            AddToggle(cardSurvival, "oneHitKill", "僵尸一击必杀", "任意攻击直接秒杀僵尸及护甲", 16, 92, 48);
+            AddToggle(cardSurvival, "noLose", "战斗不失败", "僵尸进屋或特殊条件均不判负", 312, 92, 48);
+            AddToggle(cardSurvival, "zombieInvincible", "僵尸无敌", "我是僵尸模式己方僵尸与靶子免伤", 16, 144, 48);
+            AddToggle(cardSurvival, "oneHitKillPlant", "植物一击必杀", "我是僵尸模式直接秒杀敌方植物", 312, 144, 48);
+            AddToggle(cardSurvival, "zombieSpeed", "僵尸狂暴加速", "我是僵尸模式己方僵尸 3 倍速", 16, 196, 48);
+            AddToggle(cardSurvival, "brainInvincible", "大脑无敌", "保护大脑免受伤害", 312, 196, 48);
+            AddToggle(cardSurvival, "freezeZombies", "全场僵尸定身", "冻结全部僵尸移动与动作", 16, 248, 48);
 
             var cardAssist = new CardPanel
             {
-                HeaderText = "收集与战局",
-                Bounds = R(16, 280, 628, 148)
+                HeaderText = "收集与单位控制",
+                Bounds = R(16, 332, 612, 188)
             };
             page.Controls.Add(cardAssist);
 
-            AddToggle(cardAssist, "autoCollectSun", "自动收集阳光", "自动收取场上全部阳光与脑光", 16, 42, 48);
-            AddToggle(cardAssist, "autoCollectCoin", "自动收集金币", "自动收取场上金币与银币", 320, 42, 48);
+            AddToggle(cardAssist, "autoCollectSun", "自动收集阳光", "自动收取场上全部阳光与脑光", 16, 40, 48);
+            AddToggle(cardAssist, "autoCollectCoin", "自动收集金币", "自动收取场上金币与银币", 312, 40, 48);
 
-            var btnCollect = new FlatButton { Text = "一键收集掉落", Tone = ButtonTone.Neutral, Bounds = R(16, 102, 143, 32) };
+            var btnCollect = new FlatButton { Text = "一键收集掉落", Tone = ButtonTone.Neutral, Bounds = R(16, 98, 139, 32) };
             btnCollect.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("collect_all"), true);
             cardAssist.Controls.Add(btnCollect);
 
-            var btnKill = new FlatButton { Text = "秒杀全屏僵尸", Tone = ButtonTone.Danger, Bounds = R(167, 102, 143, 32) };
+            var btnKill = new FlatButton { Text = "秒杀全屏僵尸", Tone = ButtonTone.Danger, Bounds = R(163, 98, 139, 32) };
             btnKill.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("kill_zombies"), true);
             cardAssist.Controls.Add(btnKill);
 
-            var btnKillPlants = new FlatButton { Text = "清空敌方植物", Tone = ButtonTone.Danger, Bounds = R(318, 102, 143, 32) };
+            var btnKillPlants = new FlatButton { Text = "清空敌方植物", Tone = ButtonTone.Danger, Bounds = R(310, 98, 139, 32) };
             btnKillPlants.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("kill_plants"), true);
             cardAssist.Controls.Add(btnKillPlants);
 
-            var btnWin = new FlatButton { Text = "直接本关胜利", Tone = ButtonTone.SoftAccent, Bounds = R(469, 102, 143, 32) };
+            var btnWin = new FlatButton { Text = "直接本关胜利", Tone = ButtonTone.SoftAccent, Bounds = R(457, 98, 139, 32) };
             btnWin.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("instant_win"), true);
             cardAssist.Controls.Add(btnWin);
+
+            var btnCharm = new FlatButton { Text = "集体魅惑僵尸", Tone = ButtonTone.SoftAccent, Bounds = R(16, 140, 188, 32) };
+            btnCharm.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("charm_zombies"), true);
+            cardAssist.Controls.Add(btnCharm);
+
+            var btnStrip = new FlatButton { Text = "清空僵尸护甲", Tone = ButtonTone.Neutral, Bounds = R(212, 140, 188, 32) };
+            btnStrip.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("strip_zombie_armor"), true);
+            cardAssist.Controls.Add(btnStrip);
+
+            var btnHeal = new FlatButton { Text = "全场植物满血", Tone = ButtonTone.Neutral, Bounds = R(408, 140, 188, 32) };
+            btnHeal.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("heal_plants"), true);
+            cardAssist.Controls.Add(btnHeal);
+
+            var spacer = new Panel { Bounds = R(0, 526, 10, 12), BackColor = Color.Transparent };
+            page.Controls.Add(spacer);
 
             return page;
         }
@@ -1496,45 +1608,227 @@ namespace PvzTrainerGui
             }
         }
 
-        // ==================== PAGE 4: 进度与解锁 ====================
+        // ==================== PAGE 4: 拓展与花园 ====================
+        private Panel BuildPageExtrasGarden()
+        {
+            var page = new Panel { BackColor = Palette.BgWindow, AutoScroll = true };
+
+            // Card 1: 禅境花园 & 智慧树
+            var cardGarden = new CardPanel
+            {
+                HeaderText = "禅境花园与智慧树",
+                HeaderBadge = "支持局外后台写入",
+                Bounds = R(16, 12, 612, 138)
+            };
+            page.Controls.Add(cardGarden);
+
+            var btnSupplies = new FlatButton { Text = "消耗品全 999", Tone = ButtonTone.SoftAccent, Bounds = R(16, 44, 188, 32) };
+            btnSupplies.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("garden_max_supplies"), true);
+            cardGarden.Controls.Add(btnSupplies);
+
+            var btnUnlockGarden = new FlatButton { Text = "解锁全升级与蜗牛", Tone = ButtonTone.SoftAccent, Bounds = R(212, 44, 188, 32) };
+            btnUnlockGarden.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("garden_unlock_all"), true);
+            cardGarden.Controls.Add(btnUnlockGarden);
+
+            var btnCareAll = new FlatButton { Text = "全植物成熟并收币", Tone = ButtonTone.Neutral, Bounds = R(408, 44, 188, 32) };
+            btnCareAll.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("garden_care_all"), true);
+            cardGarden.Controls.Add(btnCareAll);
+
+            cardGarden.Controls.Add(new Label
+            {
+                Text = "智慧树高度",
+                Font = Fonts.BodyBold,
+                ForeColor = Palette.TextSecondary,
+                BackColor = Color.Transparent,
+                Bounds = R(16, 90, 82, 30),
+                TextAlign = ContentAlignment.MiddleLeft
+            });
+
+            _txtTreeHeight = CreateFlatBox("1000", 102, 90, 140, 30);
+            cardGarden.Controls.Add(_txtTreeHeight);
+
+            var btnTree100 = new FlatButton { Text = "100 英尺", Tone = ButtonTone.Neutral, Bounds = R(252, 90, 96, 30) };
+            btnTree100.Click += (s, e) => { _txtTreeHeight.InputText = "100"; RequestAsync(() => BridgeClient.RunAction("garden_set_tree_height", 100), true); };
+            cardGarden.Controls.Add(btnTree100);
+
+            var btnTree1000 = new FlatButton { Text = "1000 英尺", Tone = ButtonTone.Neutral, Bounds = R(356, 90, 102, 30) };
+            btnTree1000.Click += (s, e) => { _txtTreeHeight.InputText = "1000"; RequestAsync(() => BridgeClient.RunAction("garden_set_tree_height", 1000), true); };
+            cardGarden.Controls.Add(btnTree1000);
+
+            var btnSetTree = new FlatButton { Text = "应用高度", Tone = ButtonTone.SoftAccent, Bounds = R(466, 90, 130, 30) };
+            btnSetTree.Click += (s, e) =>
+            {
+                int h;
+                if (!int.TryParse(_txtTreeHeight.InputText.Trim(), out h) || h < 0) { SetFooter("请输入有效的非负整数智慧树高度"); return; }
+                RequestAsync(() => BridgeClient.RunAction("garden_set_tree_height", h), true);
+            };
+            cardGarden.Controls.Add(btnSetTree);
+
+            // Card 2: 局内内置选卡 / 特效铲子 / 趣味特效
+            var cardTools = new CardPanel
+            {
+                HeaderText = "选卡 · 铲子 · 趣味特效",
+                Bounds = R(16, 160, 612, 184)
+            };
+            page.Controls.Add(cardTools);
+
+            cardTools.Controls.Add(new Label
+            {
+                Text = "局内选卡",
+                Font = Fonts.BodyBold,
+                ForeColor = Palette.TextSecondary,
+                BackColor = Color.Transparent,
+                Bounds = R(16, 44, 72, 30),
+                TextAlign = ContentAlignment.MiddleLeft
+            });
+
+            cardTools.Controls.Add(new Label
+            {
+                Text = "暂停战斗并唤起游戏内置选卡界面，可随时增删或更换卡槽卡牌",
+                Font = Fonts.Caption,
+                ForeColor = Palette.TextSecondary,
+                BackColor = Color.Transparent,
+                Bounds = R(92, 44, 360, 30),
+                TextAlign = ContentAlignment.MiddleLeft
+            });
+
+            var btnOpenPicker = new FlatButton { Text = "唤起内置选卡", Tone = ButtonTone.SoftAccent, Bounds = R(462, 44, 134, 30) };
+            btnOpenPicker.Click += (s, e) =>
+            {
+                string gameExe = _txtGameExe != null ? _txtGameExe.InputText.Trim() : "";
+                bool canFocus = _lastStatus != null && _lastStatus.Connected && _lastStatus.InBattle;
+                RequestAsync(() => BridgeClient.RunAction("open_packet_picker"), true);
+                if (canFocus)
+                {
+                    NativeWin.FocusGameWindow(gameExe);
+                }
+            };
+            cardTools.Controls.Add(btnOpenPicker);
+
+            cardTools.Controls.Add(new Label
+            {
+                Text = "特效铲子",
+                Font = Fonts.BodyBold,
+                ForeColor = Palette.TextSecondary,
+                BackColor = Color.Transparent,
+                Bounds = R(16, 84, 72, 30),
+                TextAlign = ContentAlignment.MiddleLeft
+            });
+
+            _cmbShovel = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDown,
+                Font = Fonts.Body,
+                BackColor = Palette.BgInput,
+                ForeColor = Palette.TextPrimary,
+                FlatStyle = FlatStyle.Flat,
+                Bounds = R(92, 86, 360, 26)
+            };
+            cardTools.Controls.Add(_cmbShovel);
+
+            var btnSetShovel = new FlatButton { Text = "切换铲子", Tone = ButtonTone.Neutral, Bounds = R(462, 84, 134, 30) };
+            btnSetShovel.Click += (s, e) =>
+            {
+                string name = (_cmbShovel.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) { SetFooter("请先连接游戏并选择或输入铲子名称"); return; }
+                RequestAsync(() => BridgeClient.SetShovel(name), true);
+            };
+            cardTools.Controls.Add(btnSetShovel);
+
+            AddToggle(cardTools, "dismemberEffect", "僵尸肢解特效", "开启僵尸阵亡肢解飞溅视觉效果", 16, 124, 48);
+            AddToggle(cardTools, "hammerFast", "锤子无冷却连锤", "锤子模式解除挥动锁定，可连续速锤", 312, 124, 48);
+
+            // Card 3: 小游戏专属快捷
+            var cardMini = new CardPanel
+            {
+                HeaderText = "小游戏专属快捷",
+                HeaderBadge = "观星 / 警戒线 / 传送门 / 宝石 / 老虎机",
+                Bounds = R(16, 354, 612, 168)
+            };
+            page.Controls.Add(cardMini);
+
+            var btnLookStar = new FlatButton { Text = "观星一键补齐", Tone = ButtonTone.SoftAccent, Bounds = R(16, 44, 188, 32) };
+            btnLookStar.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("lookstar_finish"), true);
+            cardMini.Controls.Add(btnLookStar);
+
+            var btnWarning = new FlatButton { Text = "移除警戒红线", Tone = ButtonTone.SoftAccent, Bounds = R(212, 44, 188, 32) };
+            btnWarning.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("clear_warning_line"), true);
+            cardMini.Controls.Add(btnWarning);
+
+            var btnPortalMove = new FlatButton { Text = "重随传送门位置", Tone = ButtonTone.Neutral, Bounds = R(408, 44, 188, 32) };
+            btnPortalMove.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("portal_change_pos"), true);
+            cardMini.Controls.Add(btnPortalMove);
+
+            var btnPortalClear = new FlatButton { Text = "清除全部传送门", Tone = ButtonTone.Danger, Bounds = R(16, 84, 188, 32) };
+            btnPortalClear.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("portal_clear"), true);
+            cardMini.Controls.Add(btnPortalClear);
+
+            var btnGemShuffle = new FlatButton { Text = "宝石一键洗牌", Tone = ButtonTone.Neutral, Bounds = R(212, 84, 188, 32) };
+            btnGemShuffle.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("gem_shuffle"), true);
+            cardMini.Controls.Add(btnGemShuffle);
+
+            var btnGemHole = new FlatButton { Text = "宝石一键补坑", Tone = ButtonTone.Neutral, Bounds = R(408, 84, 188, 32) };
+            btnGemHole.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("gem_fill_hole"), true);
+            cardMini.Controls.Add(btnGemHole);
+
+            var btnGemDone = new FlatButton { Text = "宝石达成目标", Tone = ButtonTone.SoftAccent, Bounds = R(16, 124, 188, 32) };
+            btnGemDone.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("gem_complete"), true);
+            cardMini.Controls.Add(btnGemDone);
+
+            var btnSlotSpin = new FlatButton { Text = "老虎机一键开转", Tone = ButtonTone.Neutral, Bounds = R(212, 124, 188, 32) };
+            btnSlotSpin.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("slot_spin"), true);
+            cardMini.Controls.Add(btnSlotSpin);
+
+            var btnSlotDone = new FlatButton { Text = "老虎机达成目标", Tone = ButtonTone.SoftAccent, Bounds = R(408, 124, 188, 32) };
+            btnSlotDone.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("slot_complete"), true);
+            cardMini.Controls.Add(btnSlotDone);
+
+            var spacer = new Panel { Bounds = R(0, 528, 10, 12), BackColor = Color.Transparent };
+            page.Controls.Add(spacer);
+
+            return page;
+        }
+
+        // ==================== PAGE 5: 进度与解锁 ====================
         private Panel BuildPageUnlocks()
         {
-            var page = new Panel { BackColor = Palette.BgWindow };
+            var page = new Panel { BackColor = Palette.BgWindow, AutoScroll = true };
 
             var cardTemp = new CardPanel
             {
-                HeaderText = "全解锁开关",
+                HeaderText = "全解锁与商店开关",
                 HeaderBadge = "关闭即还原",
-                Bounds = R(16, 12, 628, 156)
+                Bounds = R(16, 12, 612, 204)
             };
             page.Controls.Add(cardTemp);
 
-            AddToggle(cardTemp, "openAllLevel", "解锁全部关卡", "所有章节与模式直接可进（重进选关生效）", 16, 42, 48);
-            AddToggle(cardTemp, "openAllCustom", "解锁全部图鉴与装扮", "解锁植物、僵尸、道具图鉴与装扮", 320, 42, 48);
-            AddToggle(cardTemp, "openGlove", "开启植物手套", "关卡内自由移动已种植植物", 16, 96, 48);
-            AddToggle(cardTemp, "debugPanel", "官方调试面板", "开启游戏内置调试面板", 320, 96, 48);
+            AddToggle(cardTemp, "openAllLevel", "解锁全部关卡", "所有章节与模式直接可进（重进选关生效）", 16, 40, 48);
+            AddToggle(cardTemp, "openAllCustom", "解锁全部图鉴与装扮", "解锁植物、僵尸、道具图鉴与装扮", 312, 40, 48);
+            AddToggle(cardTemp, "openGlove", "开启植物手套", "关卡内自由移动已种植植物", 16, 92, 48);
+            AddToggle(cardTemp, "debugPanel", "官方调试面板", "开启游戏内置调试面板", 312, 92, 48);
+            AddToggle(cardTemp, "shopFree", "商店免费购物", "商店内全部商品 0 金币购买", 16, 144, 48);
 
             _cardSaveBackup = new CardPanel
             {
-                HeaderText = "存档与备份",
+                HeaderText = "存档备份与永久写入",
                 HeaderBadge = "尚无备份",
-                Bounds = R(16, 178, 628, 96)
+                Bounds = R(16, 226, 612, 134)
             };
             page.Controls.Add(_cardSaveBackup);
 
-            var btnBackup = new FlatButton { Text = "一键备份存档", Tone = ButtonTone.SoftAccent, Bounds = R(16, 48, 143, 34) };
+            var btnBackup = new FlatButton { Text = "一键备份存档", Tone = ButtonTone.SoftAccent, Bounds = R(16, 44, 139, 32) };
             btnBackup.Click += (s, e) => DoBackupSave();
             _cardSaveBackup.Controls.Add(btnBackup);
 
-            var btnRestore = new FlatButton { Text = "恢复最近备份", Tone = ButtonTone.Danger, Bounds = R(167, 48, 143, 34) };
+            var btnRestore = new FlatButton { Text = "恢复最近备份", Tone = ButtonTone.Danger, Bounds = R(163, 44, 139, 32) };
             btnRestore.Click += (s, e) => DoRestoreSave();
             _cardSaveBackup.Controls.Add(btnRestore);
 
-            var btnSaveGlove = new FlatButton { Text = "永久解锁手套", Tone = ButtonTone.Neutral, Bounds = R(318, 48, 143, 34) };
+            var btnSaveGlove = new FlatButton { Text = "永久解锁手套", Tone = ButtonTone.Neutral, Bounds = R(310, 44, 139, 32) };
             btnSaveGlove.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("unlock_glove_save"), true);
             _cardSaveBackup.Controls.Add(btnSaveGlove);
 
-            var btnOpenSave = new FlatButton { Text = "打开存档目录", Tone = ButtonTone.Neutral, Bounds = R(469, 48, 143, 34) };
+            var btnOpenSave = new FlatButton { Text = "打开存档目录", Tone = ButtonTone.Neutral, Bounds = R(457, 44, 139, 32) };
             btnOpenSave.Click += (s, e) =>
             {
                 try { ModInstaller.OpenFolder(ModInstaller.SaveDir); SetFooter("已打开游戏存档目录"); }
@@ -1542,11 +1836,27 @@ namespace PvzTrainerGui
             };
             _cardSaveBackup.Controls.Add(btnOpenSave);
 
+            var btnSaveFeat = new FlatButton { Text = "永久解锁全特性", Tone = ButtonTone.SoftAccent, Bounds = R(16, 86, 139, 32) };
+            btnSaveFeat.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("unlock_all_features_save"), true);
+            _cardSaveBackup.Controls.Add(btnSaveFeat);
+
+            var btnSaveLevels = new FlatButton { Text = "永久解锁全关卡", Tone = ButtonTone.Neutral, Bounds = R(163, 86, 139, 32) };
+            btnSaveLevels.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("unlock_all_levels_save"), true);
+            _cardSaveBackup.Controls.Add(btnSaveLevels);
+
+            var btnSavePackets = new FlatButton { Text = "永久解锁全卡牌", Tone = ButtonTone.Neutral, Bounds = R(310, 86, 139, 32) };
+            btnSavePackets.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("unlock_all_packets_save"), true);
+            _cardSaveBackup.Controls.Add(btnSavePackets);
+
+            var btnSkipTut = new FlatButton { Text = "跳过全部教程", Tone = ButtonTone.Neutral, Bounds = R(457, 86, 139, 32) };
+            btnSkipTut.Click += (s, e) => RequestAsync(() => BridgeClient.RunAction("skip_all_tutorials_save"), true);
+            _cardSaveBackup.Controls.Add(btnSkipTut);
+
             var cardHotkeys = new CardPanel
             {
                 HeaderText = "全局快捷键",
                 HeaderBadge = "自动记忆偏好设置",
-                Bounds = R(16, 284, 628, 144)
+                Bounds = R(16, 370, 612, 144)
             };
             page.Controls.Add(cardHotkeys);
 
@@ -1555,7 +1865,7 @@ namespace PvzTrainerGui
                 Title = "启用全局快捷键（F1 - F6）",
                 Subtitle = "游戏内随时按键触发，自动区分植物与僵尸阵营；关闭后释放热键",
                 Checked = _hotkeysEnabled,
-                Bounds = R(16, 42, 596, 48)
+                Bounds = R(16, 42, 580, 48)
             };
             _toggleHotkeys.Toggled += (ctrl, val) =>
             {
@@ -1572,7 +1882,7 @@ namespace PvzTrainerGui
                 Font = Fonts.Caption,
                 ForeColor = Palette.TextSecondary,
                 BackColor = Color.Transparent,
-                Bounds = R(18, 96, 592, 18),
+                Bounds = R(18, 96, 576, 18),
                 TextAlign = ContentAlignment.MiddleLeft
             });
 
@@ -1582,9 +1892,12 @@ namespace PvzTrainerGui
                 Font = Fonts.Caption,
                 ForeColor = Palette.TextSecondary,
                 BackColor = Color.Transparent,
-                Bounds = R(18, 116, 592, 18),
+                Bounds = R(18, 116, 576, 18),
                 TextAlign = ContentAlignment.MiddleLeft
             });
+
+            var spacer = new Panel { Bounds = R(0, 520, 10, 12), BackColor = Color.Transparent };
+            page.Controls.Add(spacer);
 
             return page;
         }
@@ -1634,7 +1947,8 @@ namespace PvzTrainerGui
 
             try
             {
-                string msg = ModInstaller.RestoreLatestSaveBackup();
+                string exePath = _txtGameExe != null ? _txtGameExe.InputText.Trim() : "";
+                string msg = ModInstaller.RestoreLatestSaveBackup(exePath);
                 SetFooter(msg);
             }
             catch (Exception ex)
@@ -1643,7 +1957,7 @@ namespace PvzTrainerGui
             }
         }
 
-        // ==================== PAGE 5: 模组与连接 ====================
+        // ==================== PAGE 6: 模组与连接 ====================
         private Panel BuildPageModSetup()
         {
             var page = new Panel { BackColor = Palette.BgWindow };
@@ -1714,14 +2028,15 @@ namespace PvzTrainerGui
             };
             cardMod.Controls.Add(btnOpenMods);
 
-            var cardLaunch = new CardPanel
+            _cardLaunch = new CardPanel
             {
                 HeaderText = "启动与渲染",
+                HeaderBadge = "游戏默认：Vulkan",
                 Bounds = R(16, 184, 628, 192)
             };
-            page.Controls.Add(cardLaunch);
+            page.Controls.Add(_cardLaunch);
 
-            cardLaunch.Controls.Add(new Label
+            _cardLaunch.Controls.Add(new Label
             {
                 Text = "游戏程序",
                 Font = Fonts.BodyBold,
@@ -1733,7 +2048,7 @@ namespace PvzTrainerGui
 
             _txtGameExe = CreateFlatBox(ModInstaller.DetectGameExe(), 88, 48, 430, 30);
             _txtGameExe.Inner.Leave += (s, e) => SaveSettings();
-            cardLaunch.Controls.Add(_txtGameExe);
+            _cardLaunch.Controls.Add(_txtGameExe);
 
             var btnBrowse = new FlatButton { Text = "浏览...", Tone = ButtonTone.Neutral, Bounds = R(528, 48, 84, 30) };
             btnBrowse.Click += (s, e) =>
@@ -1751,9 +2066,9 @@ namespace PvzTrainerGui
                     }
                 }
             };
-            cardLaunch.Controls.Add(btnBrowse);
+            _cardLaunch.Controls.Add(btnBrowse);
 
-            cardLaunch.Controls.Add(new Label
+            _cardLaunch.Controls.Add(new Label
             {
                 Text = "图形接口",
                 Font = Fonts.BodyBold,
@@ -1765,20 +2080,20 @@ namespace PvzTrainerGui
 
             _segRenderer = new SegmentedControl
             {
-                Items = new[] { "默认", "Vulkan", "DX12", "OpenGL", "Angle" },
-                SelectedIndex = 3,
+                Items = new[] { "Vulkan", "DX12", "OpenGL", "Angle" },
+                SelectedIndex = 0,
                 Bounds = R(88, 94, 524, 30)
             };
             _segRenderer.SelectedIndexChanged += idx => SaveSettings();
-            cardLaunch.Controls.Add(_segRenderer);
+            _cardLaunch.Controls.Add(_segRenderer);
 
             _btnSetupLaunch = new FlatButton { Text = "开启游戏", Tone = ButtonTone.Primary, Bounds = R(88, 140, 156, 34) };
             _btnSetupLaunch.Click += (s, e) => DoLaunchGame();
-            cardLaunch.Controls.Add(_btnSetupLaunch);
+            _cardLaunch.Controls.Add(_btnSetupLaunch);
 
             var btnReconnect = new FlatButton { Text = "重新检测连接", Tone = ButtonTone.Neutral, Bounds = R(256, 140, 148, 34) };
             btnReconnect.Click += (s, e) => RequestAsync(BridgeClient.QueryStatus, true);
-            cardLaunch.Controls.Add(btnReconnect);
+            _cardLaunch.Controls.Add(btnReconnect);
 
             return page;
         }
@@ -1856,23 +2171,15 @@ namespace PvzTrainerGui
                 }
 
                 var st = ModInstaller.GetState();
-                if (!st.FileInstalled || !st.Enabled)
+                if (!st.FileInstalled || !st.Enabled || st.NeedsUpdate)
                 {
                     ModInstaller.InstallAndEnable();
                     RefreshModInstallView();
                 }
 
-                string driver = "";
-                if (_segRenderer != null)
-                {
-                    switch (_segRenderer.SelectedIndex)
-                    {
-                        case 1: driver = "vulkan"; break;
-                        case 2: driver = "d3d12"; break;
-                        case 3: driver = "opengl3"; break;
-                        case 4: driver = "opengl3_angle"; break;
-                    }
-                }
+                string driver = _segRenderer != null
+                    ? TrainerSettings.IndexToDriver(_segRenderer.SelectedIndex)
+                    : TrainerSettings.DefaultRendererDriver;
                 ModInstaller.LaunchGame(exePath, driver);
                 SaveSettings();
                 SetFooter("已启动游戏，等待连接...");
@@ -1886,13 +2193,18 @@ namespace PvzTrainerGui
         private void RefreshModInstallView()
         {
             var st = ModInstaller.GetState();
-            bool ready = st.FileInstalled && st.Enabled;
+            bool ready = st.FileInstalled && st.Enabled && !st.NeedsUpdate;
             if (_lblModStatus != null)
             {
                 if (ready)
                 {
                     _lblModStatus.Text = "● 已安装并启用";
                     _lblModStatus.ForeColor = Palette.AccentText;
+                }
+                else if (st.FileInstalled && st.NeedsUpdate)
+                {
+                    _lblModStatus.Text = "● 已安装旧版桥接（点击「安装并启用」更新）";
+                    _lblModStatus.ForeColor = Palette.Gold;
                 }
                 else if (st.FileInstalled)
                 {
@@ -1908,7 +2220,7 @@ namespace PvzTrainerGui
 
             if (_btnSetupLaunch != null)
             {
-                string nextText = ready ? "开启游戏" : "一键安装并启动";
+                string nextText = ready ? "开启游戏" : (st.NeedsUpdate ? "更新模组并启动" : "一键安装并启动");
                 if (_btnSetupLaunch.Text != nextText)
                 {
                     _btnSetupLaunch.Text = nextText;
@@ -1916,28 +2228,55 @@ namespace PvzTrainerGui
                 }
             }
 
-            if (_navButtons.Count > 5)
+            if (_navButtons.Count > 6)
             {
-                _navButtons[5].ShowDot = !ready;
-                _navButtons[5].Invalidate();
+                _navButtons[6].ShowDot = !ready;
+                _navButtons[6].Invalidate();
             }
 
             if (_lastStatus == null || !_lastStatus.Connected)
             {
                 RefreshSmartPage(_lastStatus);
+                RefreshRendererBadge("");
             }
         }
 
-        private void RequestAsync(Func<GameStatus> action, bool userInitiated)
+        private void RefreshRendererBadge(string liveDriver)
         {
-            if (!userInitiated && Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
+            if (_cardLaunch == null) return;
+            string badge;
+            string liveName = TrainerSettings.DriverToDisplayName(liveDriver);
+            if (!string.IsNullOrEmpty(liveName))
+            {
+                badge = "当前使用：" + liveName;
+            }
+            else
+            {
+                string lastDriver = ModInstaller.DetectLastGameRenderingDriver();
+                string lastName = TrainerSettings.DriverToDisplayName(lastDriver);
+                badge = !string.IsNullOrEmpty(lastName)
+                    ? ("当前使用：" + lastName)
+                    : "游戏默认：Vulkan";
+            }
+            if (_cardLaunch.HeaderBadge != badge)
+            {
+                _cardLaunch.HeaderBadge = badge;
+                _cardLaunch.Invalidate();
+            }
+        }
+
+        private void RequestAsync(Func<GameStatus> action, bool userInitiated, bool forceEnqueue = false, bool refreshInputs = false)
+        {
+            bool mustRun = userInitiated || forceEnqueue;
+            if (!mustRun && Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
             {
                 return;
             }
-            if (userInitiated)
+            if (mustRun)
             {
-                Interlocked.Exchange(ref _requestInFlight, 1);
+                Interlocked.Increment(ref _requestInFlight);
             }
+            int seq = Interlocked.Increment(ref _requestSeq);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -1946,20 +2285,29 @@ namespace PvzTrainerGui
                 {
                     result = action();
                 }
-                catch
+                catch (Exception ex)
                 {
+                    TrainerLog.Error("MainForm.RequestAsync", ex);
                     result = new GameStatus { Connected = false };
                 }
                 finally
                 {
-                    Interlocked.Exchange(ref _requestInFlight, 0);
+                    if (Interlocked.Decrement(ref _requestInFlight) < 0)
+                    {
+                        Interlocked.Exchange(ref _requestInFlight, 0);
+                    }
                 }
 
                 if (!IsDisposed && IsHandleCreated)
                 {
                     try
                     {
-                        BeginInvoke((Action)(() => ApplyStatusToUi(result, userInitiated)));
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (seq < _lastAppliedSeq && !userInitiated) return;
+                            if (seq > _lastAppliedSeq) _lastAppliedSeq = seq;
+                            ApplyStatusToUi(result, userInitiated, refreshInputs);
+                        }));
                     }
                     catch { }
                 }
@@ -2003,13 +2351,15 @@ namespace PvzTrainerGui
             }
         }
 
-        private void ApplyStatusToUi(GameStatus st, bool userInitiated)
+        private void ApplyStatusToUi(GameStatus st, bool userInitiated, bool refreshInputs = false)
         {
             _lastStatus = st ?? new GameStatus();
 
             if (!_lastStatus.Connected)
             {
                 _wasConnected = false;
+                _bridgeVersionWarned = false;
+                RefreshRendererBadge("");
                 ApplyCampTheme(false);
                 _statusBadge.SetState(false, "未连接游戏");
                 if (_metricSun.Label != "当前阳光")
@@ -2039,7 +2389,7 @@ namespace PvzTrainerGui
                 return;
             }
 
-            bool zombieSide = _lastStatus.InBattle && (HasTrait(_lastStatus.Traits, "side_zombie") || HasTrait(_lastStatus.Traits, "feat_izm") || HasTrait(_lastStatus.Traits, "feat_izm2"));
+            bool zombieSide = IsZombieSide(_lastStatus);
             ApplyCampTheme(zombieSide);
 
             string sceneShort = "主菜单";
@@ -2076,12 +2426,51 @@ namespace PvzTrainerGui
                     : "待命中",
                 _lastStatus.Fps > 0 ? (_lastStatus.Fps + " FPS") : "");
 
-            if (!_initializedInputsFromGame)
+            if (!_initializedInputsFromGame || refreshInputs)
             {
                 _initializedInputsFromGame = true;
                 if (_lastStatus.Sun >= 0) _txtSun.InputText = _lastStatus.Sun.ToString(CultureInfo.InvariantCulture);
                 if (_lastStatus.Coin >= 0) _txtCoin.InputText = _lastStatus.Coin.ToString(CultureInfo.InvariantCulture);
                 if (_lastStatus.Crystal >= 0) _txtCrystal.InputText = _lastStatus.Crystal.ToString(CultureInfo.InvariantCulture);
+            }
+
+            RefreshRendererBadge(_lastStatus.RenderingDriver);
+
+            if (_cmbShovel != null && _lastStatus.Shovels != null && _lastStatus.Shovels.Count > 0)
+            {
+                string shSig = string.Join("|", _lastStatus.Shovels.ToArray());
+                if (shSig != _lastShovelListSig)
+                {
+                    _lastShovelListSig = shSig;
+                    string prev = _cmbShovel.Text;
+                    _cmbShovel.BeginUpdate();
+                    _cmbShovel.Items.Clear();
+                    for (int i = 0; i < _lastStatus.Shovels.Count; i++)
+                    {
+                        _cmbShovel.Items.Add(_lastStatus.Shovels[i]);
+                    }
+                    _cmbShovel.EndUpdate();
+                    if (!string.IsNullOrEmpty(_lastStatus.CurrentShovel))
+                    {
+                        _cmbShovel.Text = _lastStatus.CurrentShovel;
+                        _lastAppliedShovel = _lastStatus.CurrentShovel;
+                    }
+                    else if (!string.IsNullOrEmpty(prev))
+                    {
+                        _cmbShovel.Text = prev;
+                    }
+                    else if (_cmbShovel.Items.Count > 0)
+                    {
+                        _cmbShovel.SelectedIndex = 0;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(_lastStatus.CurrentShovel)
+                    && (_lastStatus.CurrentShovel != _lastAppliedShovel || refreshInputs)
+                    && !_cmbShovel.Focused)
+                {
+                    _lastAppliedShovel = _lastStatus.CurrentShovel;
+                    _cmbShovel.Text = _lastStatus.CurrentShovel;
+                }
             }
 
             _syncingUi = true;
@@ -2147,7 +2536,13 @@ namespace PvzTrainerGui
                 _syncingUi = false;
             }
 
-            if (!string.IsNullOrEmpty(_lastStatus.Message))
+            if (!_bridgeVersionWarned && !string.IsNullOrEmpty(_lastStatus.BridgeVersion)
+                && !string.Equals(_lastStatus.BridgeVersion, BridgeClient.ExpectedBridgeVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                _bridgeVersionWarned = true;
+                SetFooter("检测到游戏内桥接模组为旧版 (" + _lastStatus.BridgeVersion + ")，建议在「模组与连接」点击「安装并启用」并重启游戏");
+            }
+            else if (!string.IsNullOrEmpty(_lastStatus.Message))
             {
                 SetFooter(_lastStatus.Message);
             }

@@ -1,6 +1,8 @@
 # Build artifacts (published via GitHub Releases instead of tracking raw binaries)
 dist/
 bridge/build/
+mobile/dist/
+mobile/bridge/build/
 gui/app.ico
 *.tmp
 *.user

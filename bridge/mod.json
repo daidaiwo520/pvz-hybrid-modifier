@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "pvzhe.trainer.bridge",
   "name": "杂交版桌面修改器桥接",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "author": "PVZHETrainer",
   "description": "极简本地通信桥接模组，供外部静态桌面修改器实时安全控制游戏。",
   "playInstructions": "在模组管理中启用后，打开桌面修改器窗口即可实时控制。",

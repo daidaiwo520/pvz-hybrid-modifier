@@ -4,6 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace PvzTrainerGui
@@ -36,83 +38,181 @@ namespace PvzTrainerGui
         public double TimeScale = 1.0;
         public double AccelSpeed = 1.5;
         public bool InGameAccelOn;
+        public string RenderingDriver = "";
+        public string CurrentShovel = "";
+        public List<string> Shovels = new List<string>();
         public Dictionary<string, bool> Toggles = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
     }
 
     internal static class BridgeClient
     {
         public const string PipeName = "PVZHE_Trainer_Bridge_v1";
+        public const string ExpectedBridgeVersion = "1.7.0";
+
+        private static readonly object PipeLock = new object();
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         private static readonly int SelfPid = System.Diagnostics.Process.GetCurrentProcess().Id;
 
         public static GameStatus QueryStatus()
         {
-            return SendCommand("{\"cmd\":\"status\",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"status\",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}", 1, 220, 2200);
         }
 
         public static GameStatus SetToggle(string key, bool value)
         {
-            string payload = "{\"cmd\":\"toggle\",\"key\":\"" + Escape(key) + "\",\"value\":" + (value ? "true" : "false") + ",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}";
-            return SendCommand(payload);
+            string payload = "{\"cmd\":\"toggle\",\"key\":\"" + TrainerLog.EscapeJsonString(key) + "\",\"value\":" + (value ? "true" : "false") + ",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}";
+            return SendCommand(payload, 2, 260, 2500);
+        }
+
+        public static GameStatus SetToggleFast(string key, bool value, int timeoutMs)
+        {
+            string payload = "{\"cmd\":\"toggle\",\"key\":\"" + TrainerLog.EscapeJsonString(key) + "\",\"value\":" + (value ? "true" : "false") + ",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}";
+            return SendCommand(payload, 1, Math.Min(150, timeoutMs), timeoutMs);
         }
 
         public static GameStatus SetSun(long value)
         {
-            return SendCommand("{\"cmd\":\"set_sun\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"set_sun\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
+        }
+
+        public static GameStatus AddSun(long delta)
+        {
+            return SendCommand("{\"cmd\":\"add_sun\",\"value\":" + delta.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
         }
 
         public static GameStatus SetCoin(long value)
         {
-            return SendCommand("{\"cmd\":\"set_coin\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"set_coin\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
+        }
+
+        public static GameStatus AddCoin(long delta)
+        {
+            return SendCommand("{\"cmd\":\"add_coin\",\"value\":" + delta.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
         }
 
         public static GameStatus SetCrystal(int value)
         {
-            return SendCommand("{\"cmd\":\"set_crystal\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"set_crystal\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
+        }
+
+        public static GameStatus AddCrystal(int delta)
+        {
+            return SendCommand("{\"cmd\":\"add_crystal\",\"value\":" + delta.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
         }
 
         public static GameStatus SetAccelSpeed(double value)
         {
-            return SendCommand("{\"cmd\":\"set_accel_speed\",\"value\":" + value.ToString("F2", CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"set_accel_speed\",\"value\":" + value.ToString("F2", CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
         }
 
         public static GameStatus RunAction(string name, int value = 0)
         {
-            return SendCommand("{\"cmd\":\"action\",\"name\":\"" + Escape(name) + "\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}");
+            return SendCommand("{\"cmd\":\"action\",\"name\":\"" + TrainerLog.EscapeJsonString(name) + "\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
         }
 
-        private static GameStatus SendCommand(string jsonLine)
+        public static GameStatus RunActionFast(string name, int value, int timeoutMs)
         {
-            try
-            {
-                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
-                {
-                    pipe.Connect(180);
-                    byte[] req = Encoding.UTF8.GetBytes(jsonLine + "\n");
-                    pipe.Write(req, 0, req.Length);
-                    pipe.Flush();
+            return SendCommand("{\"cmd\":\"action\",\"name\":\"" + TrainerLog.EscapeJsonString(name) + "\",\"value\":" + value.ToString(CultureInfo.InvariantCulture) + "}", 1, timeoutMs, timeoutMs);
+        }
 
-                    using (var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true))
+        public static GameStatus TriggerHotkey(int index)
+        {
+            return SendCommand("{\"cmd\":\"hotkey\",\"index\":" + index.ToString(CultureInfo.InvariantCulture) + ",\"pid\":" + SelfPid.ToString(CultureInfo.InvariantCulture) + "}", 2, 260, 2500);
+        }
+
+        public static GameStatus SetShovel(string shovelName)
+        {
+            return SendCommand("{\"cmd\":\"set_shovel\",\"value\":\"" + TrainerLog.EscapeJsonString(shovelName ?? "") + "\"}", 2, 260, 2500);
+        }
+
+        public static GameStatus GivePacket(string packetKey)
+        {
+            return SendCommand("{\"cmd\":\"give_packet\",\"value\":\"" + TrainerLog.EscapeJsonString(packetKey ?? "") + "\"}", 2, 260, 2500);
+        }
+
+        private static GameStatus SendCommand(string jsonLine, int maxAttempts, int connectTimeoutMs, int readTimeoutMs)
+        {
+            lock (PipeLock)
+            {
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
+                {
+                    GameStatus result = SendCommandOnce(jsonLine, connectTimeoutMs, readTimeoutMs);
+                    if (result.Connected) return result;
+                    if (attempt + 1 < maxAttempts)
                     {
-                        string resp = reader.ReadLine();
-                        if (string.IsNullOrWhiteSpace(resp))
-                        {
-                            return new GameStatus { Connected = false };
-                        }
-                        return ParseStatus(resp);
+                        Thread.Sleep(60);
                     }
                 }
+                return new GameStatus { Connected = false };
             }
-            catch
+        }
+
+        private static GameStatus SendCommandOnce(string jsonLine, int connectTimeoutMs, int readTimeoutMs)
+        {
+            NamedPipeClientStream pipe = null;
+            try
+            {
+                pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                pipe.Connect(connectTimeoutMs);
+                byte[] req = Encoding.UTF8.GetBytes(jsonLine + "\n");
+                pipe.Write(req, 0, req.Length);
+                pipe.Flush();
+
+                var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
+                Task<string> readTask = reader.ReadLineAsync();
+                if (!readTask.Wait(readTimeoutMs))
+                {
+                    TrainerLog.Warn("BridgeClient", "Named pipe read timed out after " + readTimeoutMs + "ms");
+                    readTask.ContinueWith(t => { if (t.Exception != null) { } }, TaskContinuationOptions.OnlyOnFaulted);
+                    try { pipe.Close(); } catch { }
+                    return new GameStatus { Connected = false, Message = "通信超时" };
+                }
+                string resp = readTask.Result;
+                try { reader.Dispose(); } catch { }
+                if (string.IsNullOrWhiteSpace(resp))
+                {
+                    return new GameStatus { Connected = false };
+                }
+                return ParseStatus(resp);
+            }
+            catch (TimeoutException)
             {
                 return new GameStatus { Connected = false };
+            }
+            catch (IOException)
+            {
+                return new GameStatus { Connected = false };
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("BridgeClient.SendCommandOnce", ex);
+                return new GameStatus { Connected = false };
+            }
+            finally
+            {
+                if (pipe != null)
+                {
+                    try { pipe.Dispose(); } catch { }
+                }
             }
         }
 
         private static GameStatus ParseStatus(string json)
         {
             var st = new GameStatus();
-            var dict = Json.DeserializeObject(json) as Dictionary<string, object>;
+            Dictionary<string, object> dict;
+            try
+            {
+                dict = Json.DeserializeObject(json) as Dictionary<string, object>;
+            }
+            catch (Exception ex)
+            {
+                TrainerLog.Error("BridgeClient.ParseStatus", ex);
+                st.Connected = false;
+                st.Message = "解析响应失败";
+                return st;
+            }
+
             if (dict == null || !GetBool(dict, "ok"))
             {
                 st.Connected = false;
@@ -146,6 +246,9 @@ namespace PvzTrainerGui
             st.TimeScale = GetDouble(dict, "timeScale", 1.0);
             st.AccelSpeed = GetDouble(dict, "accelSpeed", 1.5);
             st.InGameAccelOn = GetBool(dict, "inGameAccelOn");
+            st.RenderingDriver = GetString(dict, "renderingDriver");
+            st.CurrentShovel = GetString(dict, "currentShovel");
+            st.Shovels = GetStringList(dict, "shovels");
 
             object togglesObj;
             if (dict.TryGetValue("toggles", out togglesObj))
@@ -212,11 +315,6 @@ namespace PvzTrainerGui
                 }
             }
             return res;
-        }
-
-        private static string Escape(string s)
-        {
-            return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
     }
 }

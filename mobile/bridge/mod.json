@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 3,
+  "id": "pvzhe.trainer.mobile",
+  "name": "杂交版触控悬浮修改器",
+  "version": "1.7.0-mobile",
+  "author": "PVZHETrainer",
+  "description": "跨平台游戏内 Godot 触控悬浮球修改器（支持 Android 与 PC），自带智能场景识别与植物/僵尸双主题。",
+  "playInstructions": "在模组管理中导入并启用后重启游戏，点击屏幕右上角绿色「改」悬浮球即可展开修改面板（支持拖动）。",
+  "runtimeAssembly": "Runtime/ModAssembly.dll",
+  "runtimeEntryType": "PvzTrainerBridge.TrainerBridgeEntry",
+  "runtimeApiVersion": 3,
+  "runtimeAssemblyPolicy": "required"
+}
