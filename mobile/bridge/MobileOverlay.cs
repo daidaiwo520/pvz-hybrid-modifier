@@ -286,13 +286,19 @@ namespace PvzTrainerBridge
             {
                 Name = "MainPanel",
                 Visible = false,
+                ClipContents = true,
                 MouseFilter = Control.MouseFilterEnum.Stop,
                 ProcessMode = Node.ProcessModeEnum.Always
             };
             _overlayRoot.AddChild(_panelCard);
 
-            var outerVBox = new VBoxContainer();
-            outerVBox.AddThemeConstantOverride("separation", 8);
+            var outerVBox = new VBoxContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
+            };
+            outerVBox.AddThemeConstantOverride("separation", 6);
             _panelCard.AddChild(outerVBox);
 
             // Header row
@@ -344,6 +350,8 @@ namespace PvzTrainerBridge
             _statsLabel = new Label
             {
                 Text = "阳光: --  |  金币: --  |  钻石: --  |  波次: --",
+                CustomMinimumSize = new Vector2(220, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart
             };
             _statsLabel.AddThemeFontSizeOverride("font_size", 13);
@@ -402,21 +410,35 @@ namespace PvzTrainerBridge
             };
             outerVBox.AddChild(_contentScroll);
 
+            var contentMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
+            };
+            contentMargin.AddThemeConstantOverride("margin_left", 0);
+            contentMargin.AddThemeConstantOverride("margin_top", 2);
+            contentMargin.AddThemeConstantOverride("margin_right", 8);
+            contentMargin.AddThemeConstantOverride("margin_bottom", 12);
+            _contentScroll.AddChild(contentMargin);
+
             _contentBox = new VBoxContainer
             {
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
             };
             _contentBox.AddThemeConstantOverride("separation", 8);
-            _contentScroll.AddChild(_contentBox);
+            contentMargin.AddChild(_contentBox);
 
             // Toast footer
             var toastPanel = new PanelContainer();
-            toastPanel.AddThemeStyleboxOverride("panel", MakeBox(new Color(0.07f, 0.10f, 0.09f, 0.95f), new Color(0.20f, 0.30f, 0.24f, 0.6f), 8, 1, 10, 6));
+            toastPanel.AddThemeStyleboxOverride("panel", MakeBox(new Color(0.07f, 0.10f, 0.09f, 0.95f), new Color(0.20f, 0.30f, 0.24f, 0.6f), 8, 1, 10, 5));
             outerVBox.AddChild(toastPanel);
 
             _toastLabel = new Label
             {
                 Text = _lastToast,
+                CustomMinimumSize = new Vector2(220, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart
             };
             _toastLabel.AddThemeFontSizeOverride("font_size", 13);
@@ -440,12 +462,17 @@ namespace PvzTrainerBridge
             {
                 Name = "InlineModalCard",
                 Visible = false,
+                ClipContents = true,
                 MouseFilter = Control.MouseFilterEnum.Stop,
                 ProcessMode = Node.ProcessModeEnum.Always
             };
             _overlayRoot.AddChild(_modalCard);
 
-            var modalVBox = new VBoxContainer();
+            var modalVBox = new VBoxContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill
+            };
             modalVBox.AddThemeConstantOverride("separation", 10);
             _modalCard.AddChild(modalVBox);
 
@@ -461,6 +488,8 @@ namespace PvzTrainerBridge
             _modalBodyLabel = new Label
             {
                 Text = "",
+                CustomMinimumSize = new Vector2(220, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart
             };
             _modalBodyLabel.AddThemeFontSizeOverride("font_size", 14);
@@ -516,10 +545,11 @@ namespace PvzTrainerBridge
 
             tree.Root.AddChild(_overlayLayer);
 
-            UpdateOverlayLayout(true);
             ApplyOverlayTheme();
             UpdateTabStyles();
+            UpdateOverlayLayout(true);
             RefreshOverlayState(null, true);
+            ScheduleOverlayBoundsSync();
         }
 
         private void OnBackdropGuiInput(InputEvent ev)
@@ -662,8 +692,9 @@ namespace PvzTrainerBridge
                     _panelCard.Visible = true;
                 if (_overlayTimer != null && GodotObject.IsInstanceValid(_overlayTimer))
                     _overlayTimer.WaitTime = 0.55;
-                UpdateOverlayLayout(false);
+                UpdateOverlayLayout(true);
                 RefreshOverlayState(null, true);
+                ScheduleOverlayBoundsSync();
             }
             else
             {
@@ -704,26 +735,64 @@ namespace PvzTrainerBridge
             return new Vector2(1280, 720);
         }
 
-        private void UpdateOverlayLayout(bool initial)
+        private void ScheduleOverlayBoundsSync()
+        {
+            try
+            {
+                Callable.From(() => UpdateOverlayLayout(true)).CallDeferred();
+            }
+            catch { }
+        }
+
+        private void UpdateOverlayLayout(bool force)
         {
             Vector2 vp = GetOverlayViewportSize();
-            if (!initial && vp.DistanceTo(_lastViewportSize) < 2f) return;
+            float maxW = Math.Max(300f, vp.X - 24f);
+            float maxH = Math.Max(260f, vp.Y - 24f);
+            float panelW = Math.Clamp(vp.X * 0.90f, Math.Min(320f, maxW), Math.Min(780f, maxW));
+            float panelH = Math.Clamp(vp.Y * 0.92f, Math.Min(300f, maxH), Math.Min(640f, maxH));
+            float mw = Math.Clamp(panelW * 0.86f, Math.Min(290f, maxW), Math.Min(520f, maxW));
+            float mh = Math.Clamp(panelH * 0.78f, Math.Min(210f, maxH), Math.Min(440f, panelH - 16f));
+
+            bool viewportChanged = vp.DistanceTo(_lastViewportSize) >= 2f;
+            bool panelDrifted = _panelCard != null && GodotObject.IsInstanceValid(_panelCard)
+                && (Math.Abs(_panelCard.Size.X - panelW) > 1.5f || Math.Abs(_panelCard.Size.Y - panelH) > 1.5f);
+            bool modalDrifted = _modalCard != null && GodotObject.IsInstanceValid(_modalCard)
+                && (Math.Abs(_modalCard.Size.X - mw) > 1.5f || Math.Abs(_modalCard.Size.Y - mh) > 1.5f);
+
+            if (!force && !viewportChanged && !panelDrifted && !modalDrifted) return;
             _lastViewportSize = vp;
 
-            float panelW = Math.Clamp(vp.X * 0.90f, 320f, 780f);
-            float panelH = Math.Clamp(vp.Y * 0.88f, 300f, 600f);
             if (_panelCard != null && GodotObject.IsInstanceValid(_panelCard))
             {
+                float px = MathF.Round((vp.X - panelW) * 0.5f);
+                float py = MathF.Round((vp.Y - panelH) * 0.5f);
+                _panelCard.SetAnchor(Side.Left, 0f);
+                _panelCard.SetAnchor(Side.Top, 0f);
+                _panelCard.SetAnchor(Side.Right, 0f);
+                _panelCard.SetAnchor(Side.Bottom, 0f);
+                _panelCard.OffsetLeft = px;
+                _panelCard.OffsetTop = py;
+                _panelCard.OffsetRight = px + panelW;
+                _panelCard.OffsetBottom = py + panelH;
                 _panelCard.Size = new Vector2(panelW, panelH);
-                _panelCard.Position = new Vector2((vp.X - panelW) * 0.5f, (vp.Y - panelH) * 0.5f);
+                _panelCard.Position = new Vector2(px, py);
             }
 
             if (_modalCard != null && GodotObject.IsInstanceValid(_modalCard))
             {
-                float mw = Math.Clamp(panelW * 0.86f, 290f, 520f);
-                float mh = Math.Clamp(panelH * 0.72f, 210f, 420f);
+                float mx = MathF.Round((vp.X - mw) * 0.5f);
+                float my = MathF.Round((vp.Y - mh) * 0.5f);
+                _modalCard.SetAnchor(Side.Left, 0f);
+                _modalCard.SetAnchor(Side.Top, 0f);
+                _modalCard.SetAnchor(Side.Right, 0f);
+                _modalCard.SetAnchor(Side.Bottom, 0f);
+                _modalCard.OffsetLeft = mx;
+                _modalCard.OffsetTop = my;
+                _modalCard.OffsetRight = mx + mw;
+                _modalCard.OffsetBottom = my + mh;
                 _modalCard.Size = new Vector2(mw, mh);
-                _modalCard.Position = new Vector2((vp.X - mw) * 0.5f, (vp.Y - mh) * 0.5f);
+                _modalCard.Position = new Vector2(mx, my);
             }
 
             if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
@@ -731,7 +800,7 @@ namespace PvzTrainerBridge
                 float fabSize = Math.Clamp(Math.Min(vp.X, vp.Y) * 0.095f, 56f, 72f);
                 _fabContainer.CustomMinimumSize = new Vector2(fabSize, fabSize);
                 _fabContainer.Size = new Vector2(fabSize, fabSize);
-                if (initial)
+                if (force && _fabContainer.Position == Vector2.Zero)
                 {
                     _fabContainer.Position = new Vector2(vp.X - fabSize - 18f, 84f);
                 }
@@ -917,11 +986,11 @@ namespace PvzTrainerBridge
         {
             if (_panelCard != null && GodotObject.IsInstanceValid(_panelCard))
             {
-                _panelCard.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 14, 2, 14, 12));
+                _panelCard.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 14, 2, 14, 10));
             }
             if (_modalCard != null && GodotObject.IsInstanceValid(_modalCard))
             {
-                _modalCard.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 12, 2, 14, 12));
+                _modalCard.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 12, 2, 14, 10));
             }
             if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
             {
@@ -932,6 +1001,20 @@ namespace PvzTrainerBridge
             {
                 _headerSceneLabel.AddThemeColorOverride("font_color", _zombieTheme ? new Color(0.82f, 0.72f, 0.96f) : new Color(0.68f, 0.88f, 0.76f));
             }
+            if (_contentScroll != null && GodotObject.IsInstanceValid(_contentScroll))
+            {
+                StyleScrollBar(_contentScroll.GetVScrollBar());
+            }
+        }
+
+        private void StyleScrollBar(VScrollBar vbar)
+        {
+            if (vbar == null || !GodotObject.IsInstanceValid(vbar)) return;
+            vbar.CustomMinimumSize = new Vector2(10, 0);
+            vbar.AddThemeStyleboxOverride("scroll", MakeBox(new Color(0.06f, 0.09f, 0.08f, 0.75f), new Color(0.22f, 0.30f, 0.26f, 0.35f), 5, 1, 0, 0));
+            vbar.AddThemeStyleboxOverride("grabber", MakeBox(AccentColor.Darkened(0.08f), AccentColor.Lightened(0.16f), 5, 1, 0, 0));
+            vbar.AddThemeStyleboxOverride("grabber_highlight", MakeBox(AccentColor.Lightened(0.08f), AccentColor.Lightened(0.26f), 5, 1, 0, 0));
+            vbar.AddThemeStyleboxOverride("grabber_pressed", MakeBox(AccentColor.Lightened(0.18f), Colors.White, 5, 1, 0, 0));
         }
 
         private void UpdateTabStyles()
@@ -977,6 +1060,7 @@ namespace PvzTrainerBridge
                     BuildGardenUnlockTab();
                     break;
             }
+            ScheduleOverlayBoundsSync();
         }
 
         private void BuildSmartSceneTab()
@@ -1594,6 +1678,8 @@ namespace PvzTrainerBridge
             var lbl = new Label
             {
                 Text = text,
+                CustomMinimumSize = new Vector2(220, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart
             };
             lbl.AddThemeFontSizeOverride("font_size", 13);
@@ -1607,7 +1693,8 @@ namespace PvzTrainerBridge
             var grid = new GridContainer
             {
                 Columns = columns,
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
             };
             grid.AddThemeConstantOverride("h_separation", 8);
             grid.AddThemeConstantOverride("v_separation", 8);
@@ -1927,7 +2014,7 @@ namespace PvzTrainerBridge
         {
             if (_modalBackdrop == null || _modalCard == null) return;
             ClearModalContent();
-            UpdateOverlayLayout(false);
+            UpdateOverlayLayout(true);
 
             _modalTitleLabel.Text = title;
             _modalBodyLabel.Visible = true;
@@ -1949,6 +2036,7 @@ namespace PvzTrainerBridge
 
             _modalBackdrop.Visible = true;
             _modalCard.Visible = true;
+            ScheduleOverlayBoundsSync();
         }
 
         private void ConfirmPermanentAction(string title, string body, string actionName)
@@ -1965,11 +2053,14 @@ namespace PvzTrainerBridge
             }
             if (_modalBackdrop == null || _modalCard == null) return;
             ClearModalContent();
-            UpdateOverlayLayout(false);
+            UpdateOverlayLayout(true);
 
             _modalTitleLabel.Text = "选择特效铲子";
             _modalBodyLabel.Visible = !string.IsNullOrEmpty(_snap.CurrentShovel);
             _modalBodyLabel.Text = string.IsNullOrEmpty(_snap.CurrentShovel) ? "" : ("当前使用：" + _snap.CurrentShovel);
+
+            bool modalScrolling = false;
+            ulong modalScrollEndMsec = 0;
 
             var scroll = new ScrollContainer
             {
@@ -1977,18 +2068,32 @@ namespace PvzTrainerBridge
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
                 VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
-                ScrollDeadzone = 16
+                ScrollDeadzone = 16,
+                FollowFocus = false
             };
+            scroll.ScrollStarted += () => { modalScrolling = true; };
+            scroll.ScrollEnded += () => { modalScrolling = false; modalScrollEndMsec = Time.GetTicksMsec(); };
             _modalBodyBox.AddChild(scroll);
+            StyleScrollBar(scroll.GetVScrollBar());
+
+            var gridMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
+            };
+            gridMargin.AddThemeConstantOverride("margin_right", 8);
+            gridMargin.AddThemeConstantOverride("margin_bottom", 8);
+            scroll.AddChild(gridMargin);
 
             var grid = new GridContainer
             {
                 Columns = 2,
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
             };
             grid.AddThemeConstantOverride("h_separation", 8);
             grid.AddThemeConstantOverride("v_separation", 8);
-            scroll.AddChild(grid);
+            gridMargin.AddChild(grid);
 
             for (int i = 0; i < _snap.Shovels.Count; i++)
             {
@@ -2015,6 +2120,7 @@ namespace PvzTrainerBridge
                 string captured = name;
                 btn.Pressed += () =>
                 {
+                    if (modalScrolling || (Time.GetTicksMsec() - modalScrollEndMsec < 180)) return;
                     HideInlineModal();
                     string msg = SetShovelByName(captured);
                     RefreshOverlayState(msg, false);
@@ -2029,6 +2135,7 @@ namespace PvzTrainerBridge
 
             _modalBackdrop.Visible = true;
             _modalCard.Visible = true;
+            ScheduleOverlayBoundsSync();
         }
 
         // ==================== Save Backup & Restore ====================
