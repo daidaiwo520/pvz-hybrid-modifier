@@ -34,10 +34,16 @@ namespace PvzTrainerBridge
 
         private bool _panelVisible;
         private bool _overlayFrozeGame;
+        private bool _modalFrozeGame;
         private int _activeTab;
         private bool _zombieTheme;
         private string _lastToast = "展开面板时已自动冻结战斗，点击下方功能实时生效";
         private string _lastContentSignature = "";
+
+        // Conveyor picker floating bar
+        private PanelContainer _conveyorPickerBar;
+        private Label _conveyorPickerBarLabel;
+        private bool _conveyorPickerBarMobile;
 
         // FAB touch & mouse drag state
         private bool _fabPointerDown;
@@ -164,6 +170,9 @@ namespace PvzTrainerBridge
                 _panelCard = null;
                 _modalBackdrop = null;
                 _modalCard = null;
+                _conveyorPickerBar = null;
+                _conveyorPickerBarLabel = null;
+                _modalFrozeGame = false;
                 _tabButtons.Clear();
                 _toggleButtonMap.Clear();
                 ClearDynamicTabRefs();
@@ -795,6 +804,8 @@ namespace PvzTrainerBridge
                 _modalCard.Position = new Vector2(mx, my);
             }
 
+            LayoutConveyorPickerBar(vp);
+
             if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
             {
                 float fabSize = Math.Clamp(Math.Min(vp.X, vp.Y) * 0.095f, 56f, 72f);
@@ -992,6 +1003,10 @@ namespace PvzTrainerBridge
             {
                 _modalCard.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 12, 2, 14, 10));
             }
+            if (_conveyorPickerBar != null && GodotObject.IsInstanceValid(_conveyorPickerBar))
+            {
+                _conveyorPickerBar.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 10, 2, 12, 8));
+            }
             if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
             {
                 var fabBg = _zombieTheme ? new Color(0.26f, 0.15f, 0.44f, 0.90f) : new Color(0.11f, 0.28f, 0.19f, 0.90f);
@@ -1176,6 +1191,11 @@ namespace PvzTrainerBridge
                 AddToggleButton(tGrid, "僵尸无敌", "zombieInvincible");
                 AddToggleButton(tGrid, "植物一击必杀", "oneHitKillPlant");
                 AddToggleButton(tGrid, "僵尸狂暴加速(3x)", "zombieSpeed");
+                if (_snap.HasTrait("feat_seedbank") || _snap.HasTrait("feat_conveyor"))
+                {
+                    AddToggleButton(tGrid, "五倍种植", "fiveFoldPlant");
+                }
+                AddToggleButton(tGrid, "点击改血量", "clickEditHp");
                 if (_snap.HasTrait("feat_sun") || _snap.Sun >= 0) AddToggleButton(tGrid, "自动收集脑光", "autoCollectSun");
             }
             else
@@ -1203,11 +1223,13 @@ namespace PvzTrainerBridge
                 if (_snap.HasTrait("feat_seedbank") || _snap.HasTrait("feat_conveyor"))
                 {
                     AddToggleButton(tGrid, "自由种植(无视地形)", "freePlace");
+                    AddToggleButton(tGrid, "五倍种植", "fiveFoldPlant");
                 }
                 if (_snap.HasTrait("feat_wave"))
                 {
                     AddToggleButton(tGrid, "全场僵尸定身", "freezeZombies");
                 }
+                AddToggleButton(tGrid, "点击改血量", "clickEditHp");
             }
 
             AddSectionLabel("当前战局 · 一键快捷操作");
@@ -1224,7 +1246,7 @@ namespace PvzTrainerBridge
                     AddActionButton(aGrid, "+500 脑光", () => RunOverlaySetSun(500, true));
                     AddActionButton(aGrid, "+5000 脑光", () => RunOverlaySetSun(5000, true));
                 }
-                if (_snap.HasTrait("feat_seedbank")) AddActionButton(aGrid, "局内随时换卡", TriggerInGamePacketPicker);
+                if (_snap.HasTrait("feat_seedbank") || _snap.HasTrait("feat_conveyor")) AddActionButton(aGrid, "局内随时换卡", TriggerInGamePacketPicker);
                 AddActionButton(aGrid, "一键胜利", () => RunOverlayAction("instant_win", 0));
             }
             else
@@ -1256,7 +1278,7 @@ namespace PvzTrainerBridge
                     AddActionButton(aGrid, "+500 阳光", () => RunOverlaySetSun(500, true));
                     AddActionButton(aGrid, "一键收集资源", () => RunOverlayAction("collect_all", 0));
                 }
-                if (_snap.HasTrait("feat_seedbank")) AddActionButton(aGrid, "局内随时换卡", TriggerInGamePacketPicker);
+                if (_snap.HasTrait("feat_seedbank") || _snap.HasTrait("feat_conveyor")) AddActionButton(aGrid, "局内随时换卡", TriggerInGamePacketPicker);
                 if (_snap.HasTrait("feat_wave") || _snap.HasTrait("has_zombies") || _snap.HasTrait("feat_vase") || _snap.HasTrait("feat_hammer"))
                 {
                     AddActionButton(aGrid, "秒杀全屏僵尸", () => RunOverlayAction("kill_zombies", 0));
@@ -1293,6 +1315,7 @@ namespace PvzTrainerBridge
             AddToggleButton(tGrid, "无限" + sunName, "sunMax");
             AddToggleButton(tGrid, "无限金币", "coinMax");
             AddToggleButton(tGrid, "卡牌无冷却", "noCooldown");
+            AddToggleButton(tGrid, "五倍种植(1变5)", "fiveFoldPlant");
             AddToggleButton(tGrid, "自动收阳光/脑光", "autoCollectSun");
             AddToggleButton(tGrid, "自动收金币", "autoCollectCoin");
             AddToggleButton(tGrid, "自由种植(无视地形)", "freePlace");
@@ -1407,6 +1430,7 @@ namespace PvzTrainerBridge
             AddToggleButton(tGrid, "植物一击必杀(我是僵尸)", "oneHitKillPlant");
             AddToggleButton(tGrid, "僵尸狂暴加速(3x)", "zombieSpeed");
             AddToggleButton(tGrid, "大脑无敌", "brainInvincible");
+            AddToggleButton(tGrid, "点击改血量", "clickEditHp");
 
             AddSectionLabel("战局一键操作");
             var aGrid = AddGrid(2);
@@ -1415,6 +1439,7 @@ namespace PvzTrainerBridge
             AddActionButton(aGrid, "集体魅惑僵尸", () => RunOverlayAction("charm_zombies", 0));
             AddActionButton(aGrid, "清空僵尸护甲", () => RunOverlayAction("strip_zombie_armor", 0));
             AddActionButton(aGrid, "全场植物满血", () => RunOverlayAction("heal_plants", 0));
+            AddActionButton(aGrid, "清除自定义血量规则", () => RunOverlayAction("clear_hp_rules", 0));
             AddActionButton(aGrid, "清除障碍(弹坑/墓碑)", () => RunOverlayAction("clear_obstacles", 0));
             AddActionButton(aGrid, "恢复小推车", () => RunOverlayAction("restore_mowers", 0));
             AddActionButton(aGrid, "移除小推车", () => RunOverlayAction("remove_mowers", 0));
@@ -2003,11 +2028,408 @@ namespace PvzTrainerBridge
             }
         }
 
+        private bool IsInlineModalVisible()
+        {
+            return _modalCard != null && GodotObject.IsInstanceValid(_modalCard) && _modalCard.Visible;
+        }
+
         private void HideInlineModal()
         {
             if (_modalBackdrop != null && GodotObject.IsInstanceValid(_modalBackdrop)) _modalBackdrop.Visible = false;
             if (_modalCard != null && GodotObject.IsInstanceValid(_modalCard)) _modalCard.Visible = false;
             ClearModalContent();
+            if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
+            {
+                _fabContainer.Visible = !_panelVisible;
+            }
+            if (_modalFrozeGame)
+            {
+                _modalFrozeGame = false;
+                if (!_panelVisible)
+                {
+                    ReleaseOverlayFreeze();
+                }
+            }
+        }
+
+        private void ShowUnitHpEditorModal(TowerDefenseCharacter targetChar)
+        {
+            if (targetChar == null || !GodotObject.IsInstanceValid(targetChar) || targetChar.die || targetChar.isDestroy) return;
+            var inst = targetChar.instance;
+            if (inst == null || !GodotObject.IsInstanceValid(inst)) return;
+            if (_modalBackdrop == null || _modalCard == null) return;
+
+            ClearModalContent();
+            if (!_panelVisible && !_overlayFrozeGame)
+            {
+                ApplyOverlayFreeze();
+                _modalFrozeGame = _overlayFrozeGame;
+            }
+            if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer))
+            {
+                _fabContainer.Visible = false;
+            }
+            UpdateOverlayLayout(true);
+
+            bool isPlant = targetChar is TowerDefensePlant;
+            string typeKey = GetCharacterHpRuleKey(targetChar);
+            string displayName = GetCharacterDisplayName(targetChar, typeKey);
+            double curHp = Math.Max(0.0, inst.hitpoints);
+            double maxHp = inst.hitpointsSave > 0.0 ? inst.hitpointsSave : Math.Max(1.0, targetChar.GetTotalHitPoint());
+
+            double armorCur = 0.0;
+            double armorMax = 0.0;
+            try
+            {
+                if (inst.armorList != null)
+                {
+                    for (int i = 0; i < inst.armorList.Count; i++)
+                    {
+                        var arm = inst.armorList[i];
+                        if (arm == null || !GodotObject.IsInstanceValid(arm) || arm.isRemove) continue;
+                        armorCur += Math.Max(0.0, arm.hitPoints);
+                        armorMax += Math.Max(0.0, arm.hitpointsSave > 0.0 ? arm.hitpointsSave : arm.damagePointBase);
+                    }
+                }
+            }
+            catch { }
+
+            string ruleSummary = GetActiveHpRuleSummary(typeKey);
+            string posStr = $"第 {targetChar.gridPos.Y + 1} 行 第 {targetChar.gridPos.X + 1} 列";
+            string armorStr = armorMax > 0.0 ? $"  |  护甲: {FormatHpValue(armorCur)}/{FormatHpValue(armorMax)}" : "";
+            string bodyText = $"{posStr}  |  当前本体: {FormatHpValue(curHp)} / {FormatHpValue(maxHp)}{armorStr}";
+            if (!string.IsNullOrEmpty(ruleSummary))
+            {
+                bodyText += "\n" + ruleSummary;
+            }
+
+            _modalTitleLabel.Text = (isPlant ? "植物" : "僵尸") + "血量修改 · " + displayName;
+            _modalBodyLabel.Visible = true;
+            _modalBodyLabel.Text = bodyText;
+
+            var scroll = new ScrollContainer
+            {
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+                VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
+                ScrollDeadzone = 16,
+                FollowFocus = false
+            };
+            _modalBodyBox.AddChild(scroll);
+            StyleScrollBar(scroll.GetVScrollBar());
+
+            var innerMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
+            };
+            innerMargin.AddThemeConstantOverride("margin_right", 6);
+            innerMargin.AddThemeConstantOverride("margin_bottom", 6);
+            scroll.AddChild(innerMargin);
+
+            var vbox = new VBoxContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Pass
+            };
+            vbox.AddThemeConstantOverride("separation", 8);
+            innerMargin.AddChild(vbox);
+
+            string draftMax = FormatHpValue(maxHp);
+            string draftCur = FormatHpValue(curHp);
+
+            // Row 1: Max HP
+            var maxRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            maxRow.AddThemeConstantOverride("separation", 6);
+            vbox.AddChild(maxRow);
+
+            var lblMax = new Label { Text = "血量上限", CustomMinimumSize = new Vector2(68, 38), VerticalAlignment = VerticalAlignment.Center };
+            lblMax.AddThemeFontSizeOverride("font_size", 14);
+            lblMax.AddThemeColorOverride("font_color", new Color(0.88f, 0.94f, 0.90f));
+            maxRow.AddChild(lblMax);
+
+            var maxEdit = CreateNumberEdit(draftMax, "输入上限", v => draftMax = v, 90);
+            maxRow.AddChild(maxEdit);
+
+            var btnMul10 = CreateInlineActionButton("×10", false, () =>
+            {
+                if (double.TryParse((maxEdit.Text ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0)
+                {
+                    string s = FormatHpValue(Math.Min(1e9, v * 10.0));
+                    draftMax = s;
+                    maxEdit.Text = s;
+                }
+            });
+            btnMul10.CustomMinimumSize = new Vector2(54, 38);
+            maxRow.AddChild(btnMul10);
+
+            var btnMax99999 = CreateInlineActionButton("99999", false, () =>
+            {
+                draftMax = "99999";
+                maxEdit.Text = "99999";
+            });
+            btnMax99999.CustomMinimumSize = new Vector2(64, 38);
+            maxRow.AddChild(btnMax99999);
+
+            // Row 2: Current HP
+            var curRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            curRow.AddThemeConstantOverride("separation", 6);
+            vbox.AddChild(curRow);
+
+            var lblCur = new Label { Text = "当前血量", CustomMinimumSize = new Vector2(68, 38), VerticalAlignment = VerticalAlignment.Center };
+            lblCur.AddThemeFontSizeOverride("font_size", 14);
+            lblCur.AddThemeColorOverride("font_color", new Color(0.88f, 0.94f, 0.90f));
+            curRow.AddChild(lblCur);
+
+            var curEdit = CreateNumberEdit(draftCur, "输入当前", v => draftCur = v, 90);
+            curRow.AddChild(curEdit);
+
+            var btnSyncMax = CreateInlineActionButton("=上限", false, () =>
+            {
+                string s = (maxEdit.Text ?? "").Trim();
+                if (!string.IsNullOrEmpty(s))
+                {
+                    draftCur = s;
+                    curEdit.Text = s;
+                }
+            });
+            btnSyncMax.CustomMinimumSize = new Vector2(58, 38);
+            curRow.AddChild(btnSyncMax);
+
+            var btnOne = CreateInlineActionButton("1血", false, () =>
+            {
+                draftCur = "1";
+                curEdit.Text = "1";
+            });
+            btnOne.CustomMinimumSize = new Vector2(54, 38);
+            curRow.AddChild(btnOne);
+
+            var hintLbl = new Label
+            {
+                Text = "说明：若选择「仅当局全部同类型」或「以后都用这个血量」，其他及后续出现的同类型单位将直接沿用「血量上限」的数值。",
+                CustomMinimumSize = new Vector2(220, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            hintLbl.AddThemeFontSizeOverride("font_size", 12);
+            hintLbl.AddThemeColorOverride("font_color", new Color(0.72f, 0.80f, 0.76f));
+            vbox.AddChild(hintLbl);
+
+            void TryApplyScope(int scopeMode)
+            {
+                string rawMax = (maxEdit.Text ?? draftMax ?? "").Trim();
+                string rawCur = (curEdit.Text ?? draftCur ?? "").Trim();
+                if (!double.TryParse(rawMax, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedMax) || parsedMax < 1.0 || double.IsNaN(parsedMax) || double.IsInfinity(parsedMax))
+                {
+                    _modalBodyLabel.Text = "请输入有效的血量上限（至少为 1）";
+                    return;
+                }
+                if (!double.TryParse(rawCur, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedCur) || parsedCur < 0.0 || double.IsNaN(parsedCur) || double.IsInfinity(parsedCur))
+                {
+                    _modalBodyLabel.Text = "请输入有效的当前血量（至少为 0）";
+                    return;
+                }
+
+                string msg = ApplyUnitHpModification(targetChar, parsedMax, parsedCur, scopeMode);
+                HideInlineModal();
+                _lastToast = msg;
+                if (_toastLabel != null && GodotObject.IsInstanceValid(_toastLabel))
+                {
+                    _toastLabel.Text = msg;
+                }
+            }
+
+            var scopeGrid = new GridContainer
+            {
+                Columns = 2,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+            scopeGrid.AddThemeConstantOverride("h_separation", 8);
+            scopeGrid.AddThemeConstantOverride("v_separation", 8);
+            vbox.AddChild(scopeGrid);
+
+            var btnSingle = CreateCompactButton("仅改当前这一个", new Color(0.18f, 0.25f, 0.22f), () => TryApplyScope(0));
+            btnSingle.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            btnSingle.CustomMinimumSize = new Vector2(0, 40);
+            btnSingle.AddThemeFontSizeOverride("font_size", 13);
+            scopeGrid.AddChild(btnSingle);
+
+            var btnMatch = CreateCompactButton("仅当局全部同类型", new Color(0.20f, 0.34f, 0.28f), () => TryApplyScope(1));
+            btnMatch.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            btnMatch.CustomMinimumSize = new Vector2(0, 40);
+            btnMatch.AddThemeFontSizeOverride("font_size", 13);
+            scopeGrid.AddChild(btnMatch);
+
+            var btnGlobal = CreateCompactButton("以后这个" + (isPlant ? "植物" : "僵尸") + "都用此血量上限", AccentColor, () => TryApplyScope(2));
+            btnGlobal.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            btnGlobal.CustomMinimumSize = new Vector2(0, 42);
+            btnGlobal.AddThemeFontSizeOverride("font_size", 14);
+            vbox.AddChild(btnGlobal);
+
+            if (!string.IsNullOrEmpty(ruleSummary))
+            {
+                var btnClearRule = CreateCompactButton("取消该类型已保存的血量规则", new Color(0.38f, 0.22f, 0.22f), () =>
+                {
+                    ClearHpRuleForType(typeKey);
+                    HideInlineModal();
+                    _lastToast = $"已取消「{displayName}」的血量规则（后续新生成恢复默认）";
+                    if (_toastLabel != null && GodotObject.IsInstanceValid(_toastLabel))
+                    {
+                        _toastLabel.Text = _lastToast;
+                    }
+                });
+                btnClearRule.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+                btnClearRule.CustomMinimumSize = new Vector2(0, 38);
+                btnClearRule.AddThemeFontSizeOverride("font_size", 13);
+                vbox.AddChild(btnClearRule);
+            }
+
+            var cancelBtn = CreateCompactButton("取消", new Color(0.18f, 0.22f, 0.20f), HideInlineModal);
+            cancelBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            cancelBtn.CustomMinimumSize = new Vector2(0, 40);
+            _modalActionsRow.AddChild(cancelBtn);
+
+            _modalBackdrop.Visible = true;
+            _modalCard.Visible = true;
+            ScheduleOverlayBoundsSync();
+        }
+
+        // ==================== Conveyor Picker Floating Bar ====================
+
+        private void EnsureConveyorPickerBarCreated()
+        {
+            if (_overlayRoot == null || !GodotObject.IsInstanceValid(_overlayRoot)) return;
+            if (_conveyorPickerBar != null && GodotObject.IsInstanceValid(_conveyorPickerBar)) return;
+
+            _conveyorPickerBar = new PanelContainer
+            {
+                Name = "ConveyorPickerBar",
+                Visible = false,
+                MouseFilter = Control.MouseFilterEnum.Stop,
+                ProcessMode = Node.ProcessModeEnum.Always
+            };
+            _conveyorPickerBar.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 10, 2, 12, 8));
+            _overlayRoot.AddChild(_conveyorPickerBar);
+
+            var hbox = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            hbox.AddThemeConstantOverride("separation", 8);
+            _conveyorPickerBar.AddChild(hbox);
+
+            _conveyorPickerBarLabel = new Label
+            {
+                Text = "传送带选卡（已选 0 张）：点击卡牌可连选或重复选择",
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                VerticalAlignment = VerticalAlignment.Center,
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            _conveyorPickerBarLabel.AddThemeFontSizeOverride("font_size", 13);
+            _conveyorPickerBarLabel.AddThemeColorOverride("font_color", new Color(0.92f, 0.97f, 0.94f));
+            hbox.AddChild(_conveyorPickerBarLabel);
+
+            var undoBtn = CreateCompactButton("撤销", new Color(0.24f, 0.28f, 0.26f), () =>
+            {
+                if (_conveyorPickedQueue.Count > 0)
+                {
+                    _conveyorPickedQueue.RemoveAt(_conveyorPickedQueue.Count - 1);
+                    UpdateConveyorPickerBarUI();
+                }
+            });
+            undoBtn.CustomMinimumSize = new Vector2(56, 36);
+            undoBtn.AddThemeFontSizeOverride("font_size", 13);
+            hbox.AddChild(undoBtn);
+
+            var clearBtn = CreateCompactButton("清空", new Color(0.32f, 0.22f, 0.22f), () =>
+            {
+                _conveyorPickedQueue.Clear();
+                UpdateConveyorPickerBarUI();
+            });
+            clearBtn.CustomMinimumSize = new Vector2(56, 36);
+            clearBtn.AddThemeFontSizeOverride("font_size", 13);
+            hbox.AddChild(clearBtn);
+
+            var cancelBtn = CreateCompactButton("关闭", new Color(0.20f, 0.22f, 0.25f), () =>
+            {
+                _conveyorPickedQueue.Clear();
+                CloseInGamePacketPicker(true);
+            });
+            cancelBtn.CustomMinimumSize = new Vector2(56, 36);
+            cancelBtn.AddThemeFontSizeOverride("font_size", 13);
+            hbox.AddChild(cancelBtn);
+        }
+
+        private void ShowConveyorPickerBarUI(bool mobilePreset)
+        {
+            EnsureConveyorPickerBarCreated();
+            _conveyorPickerBarMobile = mobilePreset;
+            if (_conveyorPickerBar == null || !GodotObject.IsInstanceValid(_conveyorPickerBar)) return;
+            _conveyorPickerBar.AddThemeStyleboxOverride("panel", MakeBox(PanelBgColor, AccentColor, 10, 2, 12, 8));
+            _conveyorPickerBar.Visible = true;
+            UpdateConveyorPickerBarUI();
+            LayoutConveyorPickerBar(GetOverlayViewportSize());
+        }
+
+        private void HideConveyorPickerBarUI()
+        {
+            if (_conveyorPickerBar != null && GodotObject.IsInstanceValid(_conveyorPickerBar))
+            {
+                _conveyorPickerBar.Visible = false;
+            }
+        }
+
+        private void LayoutConveyorPickerBar(Vector2 vp)
+        {
+            if (_conveyorPickerBar == null || !GodotObject.IsInstanceValid(_conveyorPickerBar) || !_conveyorPickerBar.Visible) return;
+            float barW = _conveyorPickerBarMobile
+                ? Math.Clamp(vp.X - 440f, 320f, 560f)
+                : Math.Clamp(vp.X * 0.44f, 340f, 520f);
+            barW = Math.Min(barW, Math.Max(260f, vp.X - 24f));
+            float bx = _conveyorPickerBarMobile
+                ? Math.Clamp(210f, 12f, Math.Max(12f, vp.X - barW - 12f))
+                : Math.Max(12f, vp.X - barW - 14f);
+            float by = _conveyorPickerBarMobile ? 10f : 12f;
+            _conveyorPickerBar.CustomMinimumSize = new Vector2(barW, 50f);
+            _conveyorPickerBar.Size = new Vector2(barW, 50f);
+            _conveyorPickerBar.Position = new Vector2(bx, by);
+        }
+
+        private void UpdateConveyorPickerBarUI()
+        {
+            if (_conveyorPickerBarLabel == null || !GodotObject.IsInstanceValid(_conveyorPickerBarLabel)) return;
+            if (_conveyorPickedQueue.Count == 0)
+            {
+                _conveyorPickerBarLabel.Text = "传送带选卡（已选 0 张）：点击下方卡牌可连选或重复选择，选好点「一起摇滚吧」";
+                return;
+            }
+
+            var counts = new List<(string Name, int Count)>();
+            var idxMap = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < _conveyorPickedQueue.Count; i++)
+            {
+                string nm = _conveyorPickedQueue[i].DisplayName;
+                if (idxMap.TryGetValue(nm, out int idx))
+                {
+                    counts[idx] = (nm, counts[idx].Count + 1);
+                }
+                else
+                {
+                    idxMap[nm] = counts.Count;
+                    counts.Add((nm, 1));
+                }
+            }
+
+            var parts = new List<string>();
+            int maxShow = 6;
+            for (int i = 0; i < counts.Count && i < maxShow; i++)
+            {
+                parts.Add(counts[i].Count > 1 ? (counts[i].Name + "×" + counts[i].Count) : counts[i].Name);
+            }
+            string summary = string.Join("、", parts);
+            if (counts.Count > maxShow)
+            {
+                summary += $" 等{counts.Count}种";
+            }
+            _conveyorPickerBarLabel.Text = $"传送带待添加（共 {_conveyorPickedQueue.Count} 张）：{summary}";
         }
 
         private void ShowConfirmModal(string title, string body, string confirmText, Action onConfirm)

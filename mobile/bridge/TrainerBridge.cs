@@ -17,7 +17,7 @@ namespace PvzTrainerBridge
     public sealed partial class TrainerBridgeEntry : IXWModRuntimeEntry
     {
         public const string PipeName = @"\\.\pipe\PVZHE_Trainer_Bridge_v1";
-        public const string BridgeVersion = "1.7.0";
+        public const string BridgeVersion = "1.8.0";
 
         private const int CampPlant = 0;
         private const int CampZombie = 1;
@@ -108,6 +108,11 @@ namespace PvzTrainerBridge
         private volatile bool _dismemberEffect;
         private volatile bool _hammerFast;
         private volatile bool _shopFree;
+        private volatile bool _clickEditHp;
+        private volatile bool _fiveFoldPlant;
+        private BattleEventBus _fiveFoldEventBus;
+        private bool _isSpawningFiveFoldClone;
+        private readonly Dictionary<TowerDefenseCharacterConfig, int> _coverSelfRestoreCounts = new Dictionary<TowerDefenseCharacterConfig, int>();
         private volatile int _trainerPid;
         private bool _hasOrigBackgrounder;
         private bool _origBackgrounder;
@@ -131,6 +136,30 @@ namespace PvzTrainerBridge
         private bool _pickerPrevViewButtonVisible;
         private bool _pickerSeedChildHooked;
         private bool _pickerTreeExitingHooked;
+
+        // Conveyor belt mid-battle card picker state
+        private bool _midBattlePickerConveyorMode;
+        private TowerDefenseBattleFeatureConveyorBelt _pickerConveyor;
+        private TowerDefenseBattleFeaturePacketBank _conveyorTempPacketBankFeature;
+        private TowerDefenseControlNew _conveyorTempPacketBankCtrl;
+        private bool _conveyorPickerProcessFrameHooked;
+        private CanvasItem _pickerReSelectButton;
+        private bool _pickerPrevReSelectVisible;
+        private CanvasItem _pickerPacketGroup;
+        private bool _pickerPrevPacketGroupVisible;
+        private readonly List<(string SaveKey, string DisplayName)> _conveyorPickedQueue = new List<(string, string)>();
+        private readonly List<TowerDefenseLevelPacketConfig> _conveyorTrainerPriorityQueue = new List<TowerDefenseLevelPacketConfig>();
+
+        // Click-to-edit Plant/Zombie HP state & persistent rules
+        private readonly Dictionary<string, double> _matchHpRules = new Dictionary<string, double>(StringComparer.Ordinal);
+        private readonly Dictionary<string, double> _globalHpRules = new Dictionary<string, double>(StringComparer.Ordinal);
+        private readonly HashSet<ulong> _hpAppliedCharIds = new HashSet<ulong>();
+        private bool _hpLifecycleRefreshPending;
+        private bool _hpProcessFrameHooked;
+        private bool _hpMouseWasDown;
+        private bool _hpClickPending;
+        private Vector2 _hpClickDownScreenPos;
+        private bool _hpClickDownWasPicking;
 
         // Custom in-game "加速" checkbox multiplier (vanilla default = 1.5x)
         private double _customAccelSpeed = 1.5;
@@ -201,6 +230,20 @@ namespace PvzTrainerBridge
             {
                 context.Hooks.Subscribe(XWModCharacterPoints.Lifecycle, "pvzhe-trainer-char-lifecycle", (_, ev) =>
                 {
+                    if (_matchHpRules.Count > 0 || _globalHpRules.Count > 0)
+                    {
+                        if (!_hpLifecycleRefreshPending)
+                        {
+                            _hpLifecycleRefreshPending = true;
+                            Callable.From(() =>
+                            {
+                                _hpLifecycleRefreshPending = false;
+                                if (_stopping) return;
+                                ApplyCustomHpRulesToNewUnits();
+                            }).CallDeferred();
+                        }
+                    }
+
                     if (!_unlimitedFire && !_vaseXray && !_zombieSpeed && !_noSleep) return;
                     if (_lifecycleRefreshPending) return;
                     _lifecycleRefreshPending = true;
@@ -289,6 +332,9 @@ namespace PvzTrainerBridge
             _dismemberEffect = false;
             _hammerFast = false;
             _shopFree = false;
+            _clickEditHp = false;
+            _fiveFoldPlant = false;
+            _isSpawningFiveFoldClone = false;
             Interlocked.Increment(ref _skipGeneration);
 
             if (OperatingSystem.IsWindows())
@@ -330,6 +376,8 @@ namespace PvzTrainerBridge
             ApplyDismemberEffect(false);
             SetHammerFastHook(false);
             SetShopFreeHook(false);
+            SetClickEditHpHook(false);
+            SetFiveFoldPlantHook(false);
             SetSmartNoPauseEnabled(false, false);
             if (_collectTimer != null && GodotObject.IsInstanceValid(_collectTimer))
             {
@@ -349,6 +397,13 @@ namespace PvzTrainerBridge
             _shopOriginalCosts.Clear();
             _shopModifiedStages.Clear();
             _hasOrigSeedBankMax = false;
+            DestroyConveyorTempPacketBank();
+            _conveyorPickedQueue.Clear();
+            _conveyorTrainerPriorityQueue.Clear();
+            _matchHpRules.Clear();
+            _globalHpRules.Clear();
+            _hpAppliedCharIds.Clear();
+            _coverSelfRestoreCounts.Clear();
         }
 
         private void OnBattleEntered()
@@ -373,11 +428,22 @@ namespace PvzTrainerBridge
             if (_freezeZombies) ApplyFreezeZombies(true);
             if (_dismemberEffect) ApplyDismemberEffect(true);
             if (_hammerFast) SetHammerFastHook(true);
+            if (_clickEditHp) SetClickEditHpHook(true);
+            if (_fiveFoldPlant) SetFiveFoldPlantHook(true);
+            if (_globalHpRules.Count > 0) ApplyCustomHpRulesToNewUnits();
         }
 
         private void OnBattleExited()
         {
             CloseInGamePacketPicker(false);
+            DestroyConveyorTempPacketBank();
+            _conveyorPickedQueue.Clear();
+            _conveyorTrainerPriorityQueue.Clear();
+            _matchHpRules.Clear();
+            _hpAppliedCharIds.Clear();
+            _hpLifecycleRefreshPending = false;
+            _hpClickPending = false;
+            _hpMouseWasDown = false;
             if (!_panelVisible)
             {
                 ReleaseOverlayFreeze();
@@ -2098,12 +2164,24 @@ namespace PvzTrainerBridge
 
         private void StartPipeServer()
         {
-            _pipeThread = new Thread(PipeLoop)
+            _pipeThread = new Thread(PipeThreadEntry)
             {
                 IsBackground = true,
                 Name = "PvzTrainerBridgePipe"
             };
             _pipeThread.Start();
+        }
+
+        private void PipeThreadEntry()
+        {
+            try
+            {
+                PipeLoop();
+            }
+            catch (Exception ex)
+            {
+                try { GD.PushWarning("[PvzTrainerBridge] Pipe thread stopped: " + ex); } catch { }
+            }
         }
 
         private void PipeLoop()
@@ -2176,7 +2254,8 @@ namespace PvzTrainerBridge
 
                     if (reqStream.Length > 0 && (sawNewline || reqStream.Length < MaxRequestBytes))
                     {
-                        string req = Encoding.UTF8.GetString(reqStream.GetBuffer(), 0, (int)reqStream.Length).Trim();
+                        byte[] reqBytes = reqStream.ToArray();
+                        string req = Encoding.UTF8.GetString(reqBytes, 0, reqBytes.Length).Trim();
                         if (!string.IsNullOrEmpty(req))
                         {
                             string resp = DispatchOnMainThread(req) + "\n";
@@ -2679,6 +2758,16 @@ namespace PvzTrainerBridge
                     SetShopFreeHook(val);
                     return val ? "已开启商店免费购物（全部商品 0 金币）" : "已关闭商店免费购物，已恢复原价";
 
+                case "clickEditHp":
+                    _clickEditHp = val;
+                    SetClickEditHpHook(val);
+                    return val ? "已开启点击改血量（空手且未拿铲子时点击植物/僵尸可改血）" : "已关闭点击改血量";
+
+                case "fiveFoldPlant":
+                    _fiveFoldPlant = val;
+                    SetFiveFoldPlantHook(val);
+                    return val ? "已开启五倍种植（原地种1变5，仅消耗1份阳光）" : "已关闭五倍种植";
+
                 case "smartNoPause":
                 {
                     bool gameBgInvolved = SetSmartNoPauseEnabled(val, !val);
@@ -2869,6 +2958,15 @@ namespace PvzTrainerBridge
                 case "open_packet_picker":
                     return OpenInGamePacketPicker();
 
+                case "clear_hp_rules":
+                {
+                    int totalRules = _matchHpRules.Count + _globalHpRules.Count;
+                    _matchHpRules.Clear();
+                    _globalHpRules.Clear();
+                    _hpAppliedCharIds.Clear();
+                    return totalRules > 0 ? ("已清除 " + totalRules + " 条自定义单位血量规则") : "当前没有已保存的自定义血量规则";
+                }
+
                 case "trainer_detach":
                     SetSmartNoPauseEnabled(false, false);
                     return "ok";
@@ -2884,9 +2982,12 @@ namespace PvzTrainerBridge
                         "autoCollectSun", "autoCollectCoin", "wavePaused", "noZombieSpawn",
                         "openAllLevel", "openAllCustom", "openGlove", "debugPanel",
                         "clearFog", "vaseXray", "conveyorFast", "slotFree", "noSleep", "freePlace", "expandSlots", "gemFree",
-                        "freezeZombies", "dismemberEffect", "hammerFast", "shopFree"
+                        "freezeZombies", "dismemberEffect", "hammerFast", "shopFree", "clickEditHp", "fiveFoldPlant"
                     };
                     foreach (var k in keys) ApplyToggle(k, false);
+                    _matchHpRules.Clear();
+                    _globalHpRules.Clear();
+                    _hpAppliedCharIds.Clear();
 
                     _customAccelSpeed = 1.5;
                     var lc = GetActiveLevelControl();
@@ -3688,9 +3789,12 @@ namespace PvzTrainerBridge
                 }
 
                 var seedBank = tdm.GetSeedBank();
-                if (seedBank == null || !GodotObject.IsInstanceValid(seedBank))
+                var conv = ctrl.GetFeature((StringName)"ConveyorBelt") as TowerDefenseBattleFeatureConveyorBelt;
+                bool hasVisibleSeedBank = seedBank != null && GodotObject.IsInstanceValid(seedBank) && seedBank.IsVisibleInTree();
+                bool conveyorMode = !hasVisibleSeedBank && conv != null && GodotObject.IsInstanceValid(conv);
+                if (!conveyorMode && (seedBank == null || !GodotObject.IsInstanceValid(seedBank)))
                 {
-                    return "当前关卡没有卡槽（如传送带 / 砸罐子等模式），无法唤起选卡界面";
+                    return "当前关卡既没有卡槽也没有传送带，无法唤起选卡界面";
                 }
 
                 if (_midBattlePickerActive)
@@ -3699,7 +3803,9 @@ namespace PvzTrainerBridge
                         && _pickerFeature.packetBank != null && GodotObject.IsInstanceValid(_pickerFeature.packetBank))
                     {
                         try { DisplayServer.WindowMoveToForeground(); } catch { }
-                        return "内置选卡界面已打开，选好后请点击面板上的「一起摇滚吧」恢复战斗";
+                        return _midBattlePickerConveyorMode
+                            ? "传送带选卡界面已打开，点击卡牌即可加入列表（可连选/重复选），选好后点「一起摇滚吧」"
+                            : "内置选卡界面已打开，选好后请点击面板上的「一起摇滚吧」恢复战斗";
                     }
                     CloseInGamePacketPicker(false);
                 }
@@ -3711,14 +3817,34 @@ namespace PvzTrainerBridge
                     try { pickCtrl.PacketPickRelease(); } catch { }
                 }
 
-                // Obtain or dynamically attach native PacketBank feature
+                // Obtain or dynamically attach native PacketBank feature (never trigger SeedBank dependency in conveyor levels)
                 var feat = ctrl.GetFeature((StringName)"PacketBank") as TowerDefenseBattleFeaturePacketBank;
                 bool addedDynamically = false;
                 if (feat == null || !GodotObject.IsInstanceValid(feat))
                 {
-                    ctrl.AddFeature((StringName)"PacketBank", new Godot.Collections.Dictionary());
-                    feat = ctrl.GetFeature((StringName)"PacketBank") as TowerDefenseBattleFeaturePacketBank;
-                    addedDynamically = true;
+                    if (conveyorMode)
+                    {
+                        if (_conveyorTempPacketBankCtrl == ctrl && _conveyorTempPacketBankFeature != null && GodotObject.IsInstanceValid(_conveyorTempPacketBankFeature))
+                        {
+                            feat = _conveyorTempPacketBankFeature;
+                        }
+                        else
+                        {
+                            DestroyConveyorTempPacketBank();
+                            feat = new TowerDefenseBattleFeaturePacketBank();
+                            feat.control = ctrl;
+                            feat.Init(new Godot.Collections.Dictionary());
+                            _conveyorTempPacketBankFeature = feat;
+                            _conveyorTempPacketBankCtrl = ctrl;
+                            addedDynamically = true;
+                        }
+                    }
+                    else
+                    {
+                        ctrl.AddFeature((StringName)"PacketBank", new Godot.Collections.Dictionary());
+                        feat = ctrl.GetFeature((StringName)"PacketBank") as TowerDefenseBattleFeaturePacketBank;
+                        addedDynamically = true;
+                    }
                 }
 
                 if (feat == null || !GodotObject.IsInstanceValid(feat) || feat.packetBank == null || !GodotObject.IsInstanceValid(feat.packetBank))
@@ -3727,7 +3853,7 @@ namespace PvzTrainerBridge
                 }
 
                 var pb = feat.packetBank;
-                pb.seedBank = seedBank;
+                pb.seedBank = conveyorMode ? null : seedBank;
 
                 // Ensure native category/button signals are connected on dynamically added or skipped PacketBank
                 try
@@ -3748,7 +3874,6 @@ namespace PvzTrainerBridge
                 // Save pause/time/process state and pause the battlefield while keeping SeedBank & PacketBank interactive
                 _pickerPrevPaused = tree.Paused;
                 _pickerPrevTimeScale = Engine.TimeScale;
-                _pickerPrevSeedBankMode = seedBank.ProcessMode;
                 _pickerPrevPacketBankMode = pb.ProcessMode;
                 _pickerPacketBankLayer = pb.GetParent() as CanvasLayer;
                 if (_pickerPacketBankLayer != null && GodotObject.IsInstanceValid(_pickerPacketBankLayer))
@@ -3756,25 +3881,41 @@ namespace PvzTrainerBridge
                     _pickerPrevPacketBankLayerMode = _pickerPacketBankLayer.ProcessMode;
                     _pickerPacketBankLayer.ProcessMode = Node.ProcessModeEnum.Always;
                 }
-                seedBank.ProcessMode = Node.ProcessModeEnum.Always;
                 pb.ProcessMode = Node.ProcessModeEnum.Always;
                 Engine.TimeScale = 1.0;
                 tree.Paused = true;
 
-                // Switch SeedBank into native pick mode (saves existing cooldowns & lets player click top cards to remove)
-                seedBank.Prepare();
-
                 _pickerControl = ctrl;
                 _pickerFeature = feat;
-                _pickerSeedBank = seedBank;
+                _pickerSeedBank = conveyorMode ? null : seedBank;
+                _midBattlePickerConveyorMode = conveyorMode;
+                _pickerConveyor = conveyorMode ? conv : null;
                 _midBattlePickerActive = true;
 
-                // Convert newly added cards (added while IsGameRunning()==true) to pick-mode DeletePacket too
-                if (seedBank.packetContainer != null && GodotObject.IsInstanceValid(seedBank.packetContainer))
+                if (!conveyorMode && seedBank != null && GodotObject.IsInstanceValid(seedBank))
                 {
-                    seedBank.packetContainer.ChildEnteredTree += OnPickerSeedCardEntered;
-                    _pickerSeedChildHooked = true;
+                    _pickerPrevSeedBankMode = seedBank.ProcessMode;
+                    seedBank.ProcessMode = Node.ProcessModeEnum.Always;
+                    // Switch SeedBank into native pick mode (saves existing cooldowns & lets player click top cards to remove)
+                    seedBank.Prepare();
+
+                    // Convert newly added cards (added while IsGameRunning()==true) to pick-mode DeletePacket too
+                    if (seedBank.packetContainer != null && GodotObject.IsInstanceValid(seedBank.packetContainer))
+                    {
+                        seedBank.packetContainer.ChildEnteredTree += OnPickerSeedCardEntered;
+                        _pickerSeedChildHooked = true;
+                    }
                 }
+                else if (conveyorMode)
+                {
+                    _conveyorPickedQueue.Clear();
+                    if (!_conveyorPickerProcessFrameHooked)
+                    {
+                        tree.ProcessFrame += OnConveyorPickerProcessFrame;
+                        _conveyorPickerProcessFrameHooked = true;
+                    }
+                }
+
                 pb.TreeExiting += OnPickerNodeTreeExiting;
                 _pickerTreeExitingHooked = true;
 
@@ -3794,7 +3935,7 @@ namespace PvzTrainerBridge
                     if (pb.cardItem != null && GodotObject.IsInstanceValid(pb.cardItem)) pb.cardItem.Visible = true;
                     if (pb.cardGraveStone != null && GodotObject.IsInstanceValid(pb.cardGraveStone)) pb.cardGraveStone.Visible = true;
                 }
-                else if (addedDynamically || feat.packetBankData == null || !GodotObject.IsInstanceValid(feat.packetBankData))
+                else if (conveyorMode || addedDynamically || feat.packetBankData == null || !GodotObject.IsInstanceValid(feat.packetBankData))
                 {
                     string bankKey = (feat.config != null && !string.IsNullOrEmpty(feat.config.packetBankType))
                         ? feat.config.packetBankType
@@ -3805,6 +3946,17 @@ namespace PvzTrainerBridge
                     if (data != null && GodotObject.IsInstanceValid(data))
                     {
                         feat.SetPacketBankData(data);
+                    }
+                    if (conveyorMode)
+                    {
+                        var gInst = Global.Instance;
+                        string enterMode = (gInst != null && GodotObject.IsInstanceValid(gInst)) ? (gInst.enterLevelMode ?? "") : "";
+                        bool showSpecial = string.Equals(enterMode, "OnlineLevel", StringComparison.Ordinal)
+                            || string.Equals(enterMode, "LoadLevel", StringComparison.Ordinal)
+                            || string.Equals(enterMode, "DiyLevel", StringComparison.Ordinal);
+                        if (pb.cardZombie != null && GodotObject.IsInstanceValid(pb.cardZombie)) pb.cardZombie.Visible = showSpecial;
+                        if (pb.cardItem != null && GodotObject.IsInstanceValid(pb.cardItem)) pb.cardItem.Visible = showSpecial;
+                        if (pb.cardGraveStone != null && GodotObject.IsInstanceValid(pb.cardGraveStone)) pb.cardGraveStone.Visible = showSpecial;
                     }
                 }
                 else
@@ -3834,6 +3986,22 @@ namespace PvzTrainerBridge
                     _pickerViewButton.Visible = false;
                 }
 
+                if (conveyorMode && pb.translate != null && GodotObject.IsInstanceValid(pb.translate))
+                {
+                    _pickerReSelectButton = pb.translate.GetNodeOrNull<CanvasItem>("ReSelectButton");
+                    if (_pickerReSelectButton != null && GodotObject.IsInstanceValid(_pickerReSelectButton))
+                    {
+                        _pickerPrevReSelectVisible = _pickerReSelectButton.Visible;
+                        _pickerReSelectButton.Visible = false;
+                    }
+                    _pickerPacketGroup = pb.translate.GetNodeOrNull<CanvasItem>("PacketGroup");
+                    if (_pickerPacketGroup != null && GodotObject.IsInstanceValid(_pickerPacketGroup))
+                    {
+                        _pickerPrevPacketGroupVisible = _pickerPacketGroup.Visible;
+                        _pickerPacketGroup.Visible = false;
+                    }
+                }
+
                 var legacyShop = pb.GetNodeOrNull<CanvasItem>("ShopButton");
                 if (legacyShop != null && GodotObject.IsInstanceValid(legacyShop)) legacyShop.Visible = false;
                 var legacyAlmanac = pb.GetNodeOrNull<CanvasItem>("AlmanacButton");
@@ -3854,14 +4022,181 @@ namespace PvzTrainerBridge
                     pb.translate.Position = pb.mobilePreset ? new Vector2(210f, 72f) : new Vector2(0f, 86f);
                 }
 
+                if (conveyorMode)
+                {
+                    ShowConveyorPickerBarUI(pb.mobilePreset);
+                }
+
                 try { DisplayServer.WindowMoveToForeground(); } catch { }
-                return "已暂停战斗并唤起内置选卡界面（点顶部卡槽可退卡，选完点「一起摇滚吧」恢复战斗）";
+                return conveyorMode
+                    ? "已暂停战斗并唤起传送带选卡（可多选/连选同卡，点「一起摇滚吧」立即加入传送带）"
+                    : "已暂停战斗并唤起内置选卡界面（点顶部卡槽可退卡，选完点「一起摇滚吧」恢复战斗）";
             }
             catch (Exception ex)
             {
                 CloseInGamePacketPicker(true);
                 return "唤起内置选卡界面失败：" + ex.Message;
             }
+        }
+
+        private void OnConveyorPickerProcessFrame()
+        {
+            if (!_midBattlePickerActive || !_midBattlePickerConveyorMode) return;
+            var feat = _pickerFeature;
+            if (feat == null || !GodotObject.IsInstanceValid(feat) || feat.packetList == null) return;
+            try
+            {
+                for (int i = 0; i < feat.packetList.Count; i++)
+                {
+                    var pkt = feat.packetList[i];
+                    if (pkt == null || !GodotObject.IsInstanceValid(pkt)) continue;
+                    pkt.OnPressed -= OnConveyorPickerCardPressed;
+                    pkt.OnPressed += OnConveyorPickerCardPressed;
+                    if (pkt.select)
+                    {
+                        pkt.Reset();
+                    }
+                    if (pkt.button != null && GodotObject.IsInstanceValid(pkt.button))
+                    {
+                        pkt.button.MouseFilter = Control.MouseFilterEnum.Pass;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void OnConveyorPickerCardPressed(TowerDefenseInGamePacketShow pkt)
+        {
+            if (!_midBattlePickerActive || !_midBattlePickerConveyorMode) return;
+            if (pkt == null || !GodotObject.IsInstanceValid(pkt) || pkt.config == null || !GodotObject.IsInstanceValid(pkt.config)) return;
+            try
+            {
+                string key = pkt.config.saveKey ?? "";
+                if (string.IsNullOrEmpty(key)) return;
+                string rawName = !string.IsNullOrEmpty(pkt.config.name) ? TranslateSafe(pkt.config.name) : "";
+                string displayName = string.IsNullOrWhiteSpace(rawName) ? key : rawName;
+                _conveyorPickedQueue.Add((key, displayName));
+                pkt.Reset();
+                pkt.alive = true;
+                if (pkt.button != null && GodotObject.IsInstanceValid(pkt.button))
+                {
+                    pkt.button.MouseFilter = Control.MouseFilterEnum.Pass;
+                }
+                UpdateConveyorPickerBarUI();
+            }
+            catch { }
+        }
+
+        private void DestroyConveyorTempPacketBank()
+        {
+            var feat = _conveyorTempPacketBankFeature;
+            _conveyorTempPacketBankFeature = null;
+            _conveyorTempPacketBankCtrl = null;
+            if (feat != null && GodotObject.IsInstanceValid(feat))
+            {
+                try { feat.Destroy(); } catch { }
+            }
+        }
+
+        private void InsertConveyorPriorityPacket(TowerDefenseBattleFeatureConveyorBelt conv, TowerDefenseLevelPacketConfig lpc)
+        {
+            if (conv == null || !GodotObject.IsInstanceValid(conv) || lpc == null) return;
+            if (conv.packetPrioritySpawnList == null)
+            {
+                conv.packetPrioritySpawnList = new Godot.Collections.Array<TowerDefenseLevelPacketConfig>();
+            }
+
+            // Prune trainer priority entries already consumed by ConveyorBelt.Spawn()
+            for (int i = _conveyorTrainerPriorityQueue.Count - 1; i >= 0; i--)
+            {
+                if (!conv.packetPrioritySpawnList.Contains(_conveyorTrainerPriorityQueue[i]))
+                {
+                    _conveyorTrainerPriorityQueue.RemoveAt(i);
+                }
+            }
+
+            int insertIdx = 0;
+            for (int i = 0; i < conv.packetPrioritySpawnList.Count; i++)
+            {
+                if (_conveyorTrainerPriorityQueue.Contains(conv.packetPrioritySpawnList[i]))
+                {
+                    insertIdx = i + 1;
+                }
+            }
+
+            conv.packetPrioritySpawnList.Insert(insertIdx, lpc);
+            _conveyorTrainerPriorityQueue.Add(lpc);
+        }
+
+        private string ApplyConveyorPickedQueue(TowerDefenseBattleFeatureConveyorBelt conv, List<(string SaveKey, string DisplayName)> picked)
+        {
+            if (conv == null || !GodotObject.IsInstanceValid(conv) || picked == null || picked.Count == 0)
+            {
+                return "";
+            }
+
+            int maxCount = (conv.config != null && conv.config.maxPacketCount > 0) ? conv.config.maxPacketCount : 10;
+            int immediateAdded = 0;
+            int queuedCount = 0;
+
+            for (int i = 0; i < picked.Count; i++)
+            {
+                string saveKey = picked[i].SaveKey;
+                if (string.IsNullOrEmpty(saveKey)) continue;
+
+                int curCount = (conv.conveyorBeltManager != null && GodotObject.IsInstanceValid(conv.conveyorBeltManager))
+                    ? conv.conveyorBeltManager.GetPacketCount()
+                    : maxCount;
+
+                if (curCount < maxCount)
+                {
+                    var baseCfg = TowerDefenseManager.GetPacketConfig(saveKey);
+                    if (baseCfg != null && GodotObject.IsInstanceValid(baseCfg))
+                    {
+                        var runtimeCfg = baseCfg.CreateSpawnRuntimeCopy() ?? baseCfg;
+                        var spawned = conv.SpawnPacket(runtimeCfg);
+                        if (spawned != null && GodotObject.IsInstanceValid(spawned))
+                        {
+                            if (immediateAdded > 0 && conv.conveyorBeltManager != null && GodotObject.IsInstanceValid(conv.conveyorBeltManager))
+                            {
+                                if (conv.conveyorBeltManager.isMobileUI)
+                                {
+                                    spawned.Position = new Vector2(spawned.Position.X, spawned.Position.Y + immediateAdded * 61f);
+                                }
+                                else
+                                {
+                                    spawned.Position = new Vector2(spawned.Position.X + immediateAdded * 61f, spawned.Position.Y);
+                                }
+                            }
+                            if (Global.IsMultiplayerMode && MultiPlayerManager.IsHost && MultiPlayerManager.Instance != null)
+                            {
+                                try { MultiPlayerManager.Instance.SendConveyorSpawn(runtimeCfg.saveKey, conv.config?.type ?? ""); } catch { }
+                            }
+                            immediateAdded++;
+                            continue;
+                        }
+                    }
+                }
+
+                var lpc = new TowerDefenseLevelPacketConfig();
+                lpc.packetName = saveKey;
+                InsertConveyorPriorityPacket(conv, lpc);
+                queuedCount++;
+            }
+
+            if (immediateAdded > 0 && queuedCount > 0)
+            {
+                return $"传送带已立即追加 {immediateAdded} 张卡牌，其余 {queuedCount} 张将在传送带下次发牌时依次出现";
+            }
+            if (immediateAdded > 0)
+            {
+                return $"已将 {immediateAdded} 张选中卡牌立即添加到传送带末尾";
+            }
+            if (queuedCount > 0)
+            {
+                return $"传送带已满，已将 {queuedCount} 张选中卡牌排入下一次发牌队列";
+            }
+            return "";
         }
 
         private void OnPickerSeedCardEntered(Node node)
@@ -3919,6 +4254,17 @@ namespace PvzTrainerBridge
             if (!_midBattlePickerActive) return;
             _midBattlePickerActive = false;
 
+            bool conveyorMode = _midBattlePickerConveyorMode;
+            var conv = _pickerConveyor;
+            var pickedSnapshot = (conveyorMode && _conveyorPickedQueue.Count > 0)
+                ? new List<(string SaveKey, string DisplayName)>(_conveyorPickedQueue)
+                : null;
+            var reSelectBtn = _pickerReSelectButton;
+            bool prevReSelectVis = _pickerPrevReSelectVisible;
+            var packetGroup = _pickerPacketGroup;
+            bool prevPacketGroupVis = _pickerPrevPacketGroupVisible;
+            bool unhookConvFrame = _conveyorPickerProcessFrameHooked;
+
             var feat = _pickerFeature;
             var seedBank = _pickerSeedBank;
             var rockBtn = _pickerRockButton;
@@ -3933,6 +4279,13 @@ namespace PvzTrainerBridge
             bool unhookChild = _pickerSeedChildHooked;
             bool unhookExit = _pickerTreeExitingHooked;
 
+            _midBattlePickerConveyorMode = false;
+            _pickerConveyor = null;
+            _pickerReSelectButton = null;
+            _pickerPacketGroup = null;
+            _conveyorPickerProcessFrameHooked = false;
+            _conveyorPickedQueue.Clear();
+
             _pickerControl = null;
             _pickerFeature = null;
             _pickerSeedBank = null;
@@ -3941,6 +4294,34 @@ namespace PvzTrainerBridge
             _pickerPacketBankLayer = null;
             _pickerSeedChildHooked = false;
             _pickerTreeExitingHooked = false;
+
+            HideConveyorPickerBarUI();
+
+            try
+            {
+                if (unhookConvFrame)
+                {
+                    var t = Engine.GetMainLoop() as SceneTree;
+                    if (t != null) t.ProcessFrame -= OnConveyorPickerProcessFrame;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (conveyorMode && feat != null && GodotObject.IsInstanceValid(feat) && feat.packetList != null)
+                {
+                    for (int i = 0; i < feat.packetList.Count; i++)
+                    {
+                        var pkt = feat.packetList[i];
+                        if (pkt != null && GodotObject.IsInstanceValid(pkt))
+                        {
+                            pkt.OnPressed -= OnConveyorPickerCardPressed;
+                        }
+                    }
+                }
+            }
+            catch { }
 
             try
             {
@@ -3980,6 +4361,14 @@ namespace PvzTrainerBridge
                 if (viewBtn != null && GodotObject.IsInstanceValid(viewBtn))
                 {
                     viewBtn.Visible = prevViewVis;
+                }
+                if (reSelectBtn != null && GodotObject.IsInstanceValid(reSelectBtn))
+                {
+                    reSelectBtn.Visible = prevReSelectVis;
+                }
+                if (packetGroup != null && GodotObject.IsInstanceValid(packetGroup))
+                {
+                    packetGroup.Visible = prevPacketGroupVis;
                 }
             }
             catch { }
@@ -4037,6 +4426,23 @@ namespace PvzTrainerBridge
             }
             catch { }
 
+            if (restoreBattle && conveyorMode && pickedSnapshot != null && pickedSnapshot.Count > 0
+                && conv != null && GodotObject.IsInstanceValid(conv))
+            {
+                try
+                {
+                    string convMsg = ApplyConveyorPickedQueue(conv, pickedSnapshot);
+                    if (!string.IsNullOrEmpty(convMsg))
+                    {
+                        _lastToast = convMsg;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogWarnThrottled("picker_apply_conveyor", ex);
+                }
+            }
+
             if (restoreBattle && seedBank != null && GodotObject.IsInstanceValid(seedBank))
             {
                 try
@@ -4093,6 +4499,679 @@ namespace PvzTrainerBridge
                 }
             }
             catch { }
+        }
+
+        // ==================== Click-to-Edit Plant/Zombie HP ====================
+
+        private void SetClickEditHpHook(bool enabled)
+        {
+            _hpMouseWasDown = false;
+            _hpClickPending = false;
+            try
+            {
+                var tree = Engine.GetMainLoop() as SceneTree;
+                if (tree == null) return;
+                if (enabled && !_hpProcessFrameHooked)
+                {
+                    tree.ProcessFrame += OnClickEditHpProcessFrame;
+                    _hpProcessFrameHooked = true;
+                }
+                else if (!enabled && _hpProcessFrameHooked)
+                {
+                    tree.ProcessFrame -= OnClickEditHpProcessFrame;
+                    _hpProcessFrameHooked = false;
+                }
+            }
+            catch { }
+        }
+
+        private void OnClickEditHpProcessFrame()
+        {
+            if (_stopping || !_clickEditHp) return;
+            try
+            {
+                var tdm = TowerDefenseManager.Instance;
+                var ctrl = (tdm != null && GodotObject.IsInstanceValid(tdm)) ? tdm.currentControl : null;
+                var tree = Engine.GetMainLoop() as SceneTree;
+                var vp = tree?.Root;
+                if (tdm == null || !GodotObject.IsInstanceValid(tdm) || !tdm.IsGameRunning()
+                    || ctrl == null || !GodotObject.IsInstanceValid(ctrl) || ctrl.isView
+                    || tree == null || tree.Paused || vp == null)
+                {
+                    _hpMouseWasDown = false;
+                    _hpClickPending = false;
+                    return;
+                }
+
+                if (_panelVisible || _midBattlePickerActive || IsInlineModalVisible())
+                {
+                    _hpMouseWasDown = false;
+                    _hpClickPending = false;
+                    return;
+                }
+
+                bool isDown = false;
+                try
+                {
+                    isDown = Input.IsMouseButtonPressed(MouseButton.Left) || Input.IsActionPressed((StringName)"Press");
+                }
+                catch { }
+
+                Vector2 screenPos = vp.GetMousePosition();
+                var pickCtrl = tdm.GetPacketPickControl();
+
+                if (isDown && !_hpMouseWasDown)
+                {
+                    _hpMouseWasDown = true;
+                    _hpClickDownScreenPos = screenPos;
+                    _hpClickDownWasPicking = IsCurrentlyPickingAnything(ctrl, pickCtrl);
+                    _hpClickPending = !_hpClickDownWasPicking && !IsPointerBlockedByUi(vp, ctrl, tdm, screenPos);
+                    return;
+                }
+
+                bool released = !isDown && _hpMouseWasDown;
+                bool instantFallback = false;
+                if (!isDown && !_hpMouseWasDown)
+                {
+                    try { instantFallback = Input.IsActionJustReleased((StringName)"Press"); } catch { }
+                }
+
+                if (released || instantFallback)
+                {
+                    _hpMouseWasDown = false;
+                    bool pending = released ? _hpClickPending : (!IsCurrentlyPickingAnything(ctrl, pickCtrl) && !IsPointerBlockedByUi(vp, ctrl, tdm, screenPos));
+                    _hpClickPending = false;
+                    if (!pending) return;
+
+                    if (released && _hpClickDownScreenPos.DistanceTo(screenPos) > 28f) return;
+                    if (IsCurrentlyPickingAnything(ctrl, pickCtrl)) return;
+                    if (pickCtrl != null && GodotObject.IsInstanceValid(pickCtrl) && pickCtrl.HasPacketInteractionThisFrame) return;
+                    if (IsPointerBlockedByUi(vp, ctrl, tdm, screenPos)) return;
+
+                    var clicked = TryFindClickedCharacter(tdm, screenPos);
+                    if (clicked != null)
+                    {
+                        ShowUnitHpEditorModal(clicked);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsCurrentlyPickingAnything(TowerDefenseControlNew ctrl, PacketPickControl pickCtrl)
+        {
+            if (pickCtrl != null && GodotObject.IsInstanceValid(pickCtrl) && pickCtrl.IsPicking())
+            {
+                return true;
+            }
+            try
+            {
+                var sh = ctrl.GetFeature((StringName)"Shovel") as TowerDefenseBattleFeatureShovel;
+                if (sh != null && GodotObject.IsInstanceValid(sh) && sh.shovelManager != null
+                    && GodotObject.IsInstanceValid(sh.shovelManager) && sh.shovelManager.shovelPick)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            try
+            {
+                var gl = ctrl.GetFeature((StringName)"Glove") as TowerDefenseBattleFeatureGlove;
+                if (gl != null && GodotObject.IsInstanceValid(gl) && gl.glovePick)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool IsPointerBlockedByUi(Viewport vp, TowerDefenseControlNew ctrl, TowerDefenseManager tdm, Vector2 screenPos)
+        {
+            if (_fabContainer != null && GodotObject.IsInstanceValid(_fabContainer)
+                && _fabContainer.IsVisibleInTree() && _fabContainer.GetGlobalRect().HasPoint(screenPos))
+            {
+                return true;
+            }
+
+            try
+            {
+                if (TowerDefenseManager.IsPointerInPacketBankArea(screenPos))
+                {
+                    return true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var hovered = vp.GuiGetHoveredControl();
+                while (hovered != null && GodotObject.IsInstanceValid(hovered))
+                {
+                    if (hovered.IsVisibleInTree() && hovered.MouseFilter != Control.MouseFilterEnum.Ignore
+                        && hovered.GetGlobalRect().HasPoint(screenPos))
+                    {
+                        if (hovered is BaseButton || hovered is Godot.Range || hovered is LineEdit
+                            || hovered is TextEdit || hovered is ItemList || hovered is Tree
+                            || hovered is TabBar || hovered is ScrollContainer || hovered is TowerDefenseInGamePacketShow)
+                        {
+                            return true;
+                        }
+                    }
+                    hovered = hovered.GetParent() as Control;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var sb = tdm.GetSeedBank();
+                if (sb != null && GodotObject.IsInstanceValid(sb) && sb.IsVisibleInTree() && sb.GetGlobalRect().HasPoint(screenPos))
+                {
+                    return true;
+                }
+                var conv = ctrl.GetFeature((StringName)"ConveyorBelt") as TowerDefenseBattleFeatureConveyorBelt;
+                if (conv != null && GodotObject.IsInstanceValid(conv) && conv.conveyorBeltManager != null
+                    && GodotObject.IsInstanceValid(conv.conveyorBeltManager) && conv.conveyorBeltManager.IsVisibleInTree()
+                    && conv.conveyorBeltManager.GetGlobalRect().HasPoint(screenPos))
+                {
+                    return true;
+                }
+                var sh = ctrl.GetFeature((StringName)"Shovel") as TowerDefenseBattleFeatureShovel;
+                if (sh != null && GodotObject.IsInstanceValid(sh) && sh.shovelManager != null
+                    && GodotObject.IsInstanceValid(sh.shovelManager) && sh.shovelManager.shovelButton != null
+                    && GodotObject.IsInstanceValid(sh.shovelManager.shovelButton)
+                    && sh.shovelManager.shovelButton.IsVisibleInTree()
+                    && sh.shovelManager.shovelButton.GetGlobalRect().HasPoint(screenPos))
+                {
+                    return true;
+                }
+                var gl = ctrl.GetFeature((StringName)"Glove") as TowerDefenseBattleFeatureGlove;
+                if (gl != null && GodotObject.IsInstanceValid(gl) && gl.gloveManager is Control glCtrl
+                    && GodotObject.IsInstanceValid(glCtrl) && glCtrl.IsVisibleInTree()
+                    && glCtrl.GetGlobalRect().HasPoint(screenPos))
+                {
+                    return true;
+                }
+                var lc = GetActiveLevelControl();
+                if (lc != null && HasVisibleInteractiveButtonAtPoint(lc, screenPos, 6))
+                {
+                    return true;
+                }
+                if (HasVisibleInteractiveButtonAtPoint(ctrl, screenPos, 5))
+                {
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        private static bool HasVisibleInteractiveButtonAtPoint(Node root, Vector2 screenPos, int maxDepth)
+        {
+            if (root == null || maxDepth < 0 || !GodotObject.IsInstanceValid(root)) return false;
+            if (root is CanvasItem ci && !ci.IsVisibleInTree()) return false;
+            if (root is BaseButton btn && btn.MouseFilter != Control.MouseFilterEnum.Ignore && btn.GetGlobalRect().HasPoint(screenPos))
+            {
+                return true;
+            }
+            if (maxDepth == 0) return false;
+            int count = root.GetChildCount();
+            for (int i = 0; i < count; i++)
+            {
+                if (HasVisibleInteractiveButtonAtPoint(root.GetChild(i), screenPos, maxDepth - 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static TowerDefenseCharacter TryFindClickedCharacter(TowerDefenseManager tdm, Vector2 screenPos)
+        {
+            var reg = tdm.characterRegistry;
+            if (reg == null || !GodotObject.IsInstanceValid(reg)) return null;
+            var list = reg.GetCleanCharactersList();
+            if (list == null || list.Count == 0) return null;
+
+            TowerDefenseCharacter best = null;
+            bool bestExact = false;
+            float bestDistSq = 1e30f;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ch = list[i];
+                if (ch == null || !GodotObject.IsInstanceValid(ch)) continue;
+                if (!(ch is TowerDefensePlant) && !(ch is TowerDefenseZombie)) continue;
+                if (ch.die || ch.isDestroy || !ch.IsVisibleInTree()) continue;
+                if (ch.instance == null || !GodotObject.IsInstanceValid(ch.instance)) continue;
+
+                Vector2 worldPos;
+                try
+                {
+                    worldPos = ch.GetCanvasTransform().AffineInverse() * screenPos;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                Rect2 rect = ch.WorldHitRect;
+                if (rect.Size.X < 8f || rect.Size.Y < 8f)
+                {
+                    Vector2 c = ch.GetLogicalGlobalPosition();
+                    rect = new Rect2(c - new Vector2(32f, 36f), new Vector2(64f, 72f));
+                }
+
+                bool exact = rect.HasPoint(worldPos);
+                bool padded = exact || rect.Grow(12f).HasPoint(worldPos);
+                if (!padded) continue;
+
+                float distSq = rect.GetCenter().DistanceSquaredTo(worldPos);
+                if (best == null || (exact && !bestExact) || (exact == bestExact && distSq < bestDistSq))
+                {
+                    best = ch;
+                    bestExact = exact;
+                    bestDistSq = distSq;
+                }
+            }
+
+            return best;
+        }
+
+        private static string GetCharacterHpRuleKey(TowerDefenseCharacter ch)
+        {
+            if (ch == null || !GodotObject.IsInstanceValid(ch)) return "";
+            string side = ch is TowerDefensePlant ? "P:" : "Z:";
+            string raw = "";
+            try { raw = ch.config != null ? (ch.config.name ?? "") : ""; } catch { }
+            if (string.IsNullOrEmpty(raw))
+            {
+                try { raw = ch.packet != null ? (ch.packet.saveKey ?? "") : ""; } catch { }
+            }
+            if (string.IsNullOrEmpty(raw))
+            {
+                raw = ch.GetType().Name;
+            }
+            return side + raw;
+        }
+
+        private static string GetCharacterDisplayName(TowerDefenseCharacter ch, string typeKey)
+        {
+            if (ch != null && GodotObject.IsInstanceValid(ch))
+            {
+                try
+                {
+                    if (ch.packet != null && GodotObject.IsInstanceValid(ch.packet) && !string.IsNullOrWhiteSpace(ch.packet.name))
+                    {
+                        string tr = TranslateSafe(ch.packet.name);
+                        if (!string.IsNullOrWhiteSpace(tr)) return tr;
+                    }
+                }
+                catch { }
+                try
+                {
+                    string cfgName = ch.config != null ? (ch.config.name ?? "") : "";
+                    if (!string.IsNullOrWhiteSpace(cfgName))
+                    {
+                        var pktCfg = TowerDefenseManager.GetPacketConfigReadOnly(cfgName);
+                        if (pktCfg != null && GodotObject.IsInstanceValid(pktCfg) && !string.IsNullOrWhiteSpace(pktCfg.name))
+                        {
+                            string tr = TranslateSafe(pktCfg.name);
+                            if (!string.IsNullOrWhiteSpace(tr)) return tr;
+                        }
+                        string trCfg = TranslateSafe(cfgName);
+                        if (!string.IsNullOrWhiteSpace(trCfg)) return trCfg;
+                    }
+                }
+                catch { }
+            }
+            return string.IsNullOrEmpty(typeKey) ? "未知单位" : typeKey;
+        }
+
+        private static void ApplyHpToCharacter(TowerDefenseCharacter ch, double newMaxHp, double newCurHp)
+        {
+            if (ch == null || !GodotObject.IsInstanceValid(ch) || ch.die || ch.isDestroy) return;
+            var inst = ch.instance;
+            if (inst == null || !GodotObject.IsInstanceValid(inst)) return;
+
+            double prevHp = inst.hitpoints;
+            double safeMax = Math.Max(1.0, newMaxHp);
+            double safeCur = Math.Max(0.0, newCurHp);
+
+            inst.hitpointsSave = safeMax;
+            if (safeMax <= inst.hitpointsNearDeath)
+            {
+                inst.hitpointsNearDeath = 0.0;
+            }
+            inst.hitpointsBase = Math.Max(0.0, safeMax - inst.hitpointsNearDeath);
+            inst.hitpoints = safeCur;
+
+            try { inst.RefreshDamagePoint(true); } catch { }
+            if (ch.showHealthComponent != null && !ch.showHealthComponent.IsReleased)
+            {
+                try { ch.showHealthComponent.MarkDirty(); } catch { }
+            }
+            if (ch is TowerDefensePlant plant && safeCur > prevHp && prevHp > 0.0 && !inst.die && !ch.IsEffectImmune)
+            {
+                try
+                {
+                    var onRestored = typeof(TowerDefensePlant).GetMethod("OnBodyHealthRestored", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    onRestored?.Invoke(plant, new object[] { prevHp });
+                }
+                catch { }
+            }
+            if (safeCur <= 0.0 && !inst.die && !ch.die)
+            {
+                try { ch.Hurt(1e12, false, Vector2.Zero, false, -1.0); } catch { }
+            }
+        }
+
+        private void ApplyCustomHpRulesToNewUnits()
+        {
+            if (_matchHpRules.Count == 0 && _globalHpRules.Count == 0) return;
+            try
+            {
+                var reg = TowerDefenseManager.Instance?.characterRegistry;
+                if (reg == null || !GodotObject.IsInstanceValid(reg)) return;
+                var list = reg.GetCleanCharactersList();
+                if (list == null) return;
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var ch = list[i];
+                    if (ch == null || !GodotObject.IsInstanceValid(ch)) continue;
+                    if (!(ch is TowerDefensePlant) && !(ch is TowerDefenseZombie)) continue;
+                    if (ch.die || ch.isDestroy || ch.instance == null || !GodotObject.IsInstanceValid(ch.instance)) continue;
+
+                    ulong id = ch.GetInstanceId();
+                    if (_hpAppliedCharIds.Contains(id)) continue;
+                    _hpAppliedCharIds.Add(id);
+
+                    string key = GetCharacterHpRuleKey(ch);
+                    if (string.IsNullOrEmpty(key)) continue;
+
+                    if (_matchHpRules.TryGetValue(key, out double targetMax) || _globalHpRules.TryGetValue(key, out targetMax))
+                    {
+                        ApplyHpToCharacter(ch, targetMax, targetMax);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private string ApplyUnitHpModification(TowerDefenseCharacter targetChar, double newMaxHp, double newCurHp, int scopeMode)
+        {
+            if (targetChar == null || !GodotObject.IsInstanceValid(targetChar) || targetChar.die || targetChar.isDestroy)
+            {
+                return "目标单位已失效或已死亡，未修改血量";
+            }
+
+            double safeMax = Math.Max(1.0, newMaxHp);
+            double safeCur = Math.Max(0.0, newCurHp);
+            string typeKey = GetCharacterHpRuleKey(targetChar);
+            string displayName = GetCharacterDisplayName(targetChar, typeKey);
+
+            // Always apply exact Max + Current HP to the clicked target unit
+            ApplyHpToCharacter(targetChar, safeMax, safeCur);
+            ulong targetId = targetChar.GetInstanceId();
+            _hpAppliedCharIds.Add(targetId);
+
+            if (scopeMode == 0)
+            {
+                return $"已修改「{displayName}」血量：{FormatHpValue(safeCur)} / {FormatHpValue(safeMax)}";
+            }
+
+            if (scopeMode == 1)
+            {
+                _matchHpRules[typeKey] = safeMax;
+            }
+            else if (scopeMode == 2)
+            {
+                _matchHpRules.Remove(typeKey);
+                _globalHpRules[typeKey] = safeMax;
+            }
+
+            int otherCount = 0;
+            try
+            {
+                var reg = TowerDefenseManager.Instance?.characterRegistry;
+                var list = (reg != null && GodotObject.IsInstanceValid(reg)) ? reg.GetCleanCharactersList() : null;
+                if (list != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var ch = list[i];
+                        if (ch == null || !GodotObject.IsInstanceValid(ch) || ch.die || ch.isDestroy) continue;
+                        if (!(ch is TowerDefensePlant) && !(ch is TowerDefenseZombie)) continue;
+                        if (ch.GetInstanceId() == targetId) continue;
+                        if (!string.Equals(GetCharacterHpRuleKey(ch), typeKey, StringComparison.Ordinal)) continue;
+
+                        // Other existing & future units inherit Max HP rather than Current HP
+                        ApplyHpToCharacter(ch, safeMax, safeMax);
+                        _hpAppliedCharIds.Add(ch.GetInstanceId());
+                        otherCount++;
+                    }
+                }
+            }
+            catch { }
+
+            string scopeText = scopeMode == 1 ? "仅当局同类型" : "以后全局同类型";
+            string extra = otherCount > 0 ? $"（另有 {otherCount} 个同类型已按上限 {FormatHpValue(safeMax)} 同步）" : $"（后续同类型将沿用上限 {FormatHpValue(safeMax)}）";
+            return $"[{scopeText}] 已修改「{displayName}」{FormatHpValue(safeCur)}/{FormatHpValue(safeMax)}{extra}";
+        }
+
+        private void ClearHpRuleForType(string typeKey)
+        {
+            if (string.IsNullOrEmpty(typeKey)) return;
+            _matchHpRules.Remove(typeKey);
+            _globalHpRules.Remove(typeKey);
+        }
+
+        private string GetActiveHpRuleSummary(string typeKey)
+        {
+            if (string.IsNullOrEmpty(typeKey)) return "";
+            if (_matchHpRules.TryGetValue(typeKey, out double mVal))
+            {
+                return "当前规则：仅当局上限 " + FormatHpValue(mVal);
+            }
+            if (_globalHpRules.TryGetValue(typeKey, out double gVal))
+            {
+                return "当前规则：以后全局上限 " + FormatHpValue(gVal);
+            }
+            return "";
+        }
+
+        private static string FormatHpValue(double val)
+        {
+            if (double.IsNaN(val) || double.IsInfinity(val)) return "0";
+            if (Math.Abs(val - Math.Round(val)) < 0.005)
+            {
+                return ((long)Math.Round(val)).ToString(CultureInfo.InvariantCulture);
+            }
+            return val.ToString("0.##", CultureInfo.InvariantCulture);
+        }
+
+        // ==================== Five-Fold Planting (1 -> 5 at Same Spot, Single Cost) ====================
+
+        private void SetFiveFoldPlantHook(bool enabled)
+        {
+            try
+            {
+                if (_fiveFoldEventBus != null && GodotObject.IsInstanceValid(_fiveFoldEventBus))
+                {
+                    _fiveFoldEventBus.OnPlantManuallyPlanted -= OnFiveFoldPlantManuallyPlanted;
+                }
+            }
+            catch { }
+            _fiveFoldEventBus = null;
+
+            if (!enabled) return;
+
+            try
+            {
+                var bus = BattleEventBus.Instance;
+                if (bus != null && GodotObject.IsInstanceValid(bus))
+                {
+                    bus.OnPlantManuallyPlanted += OnFiveFoldPlantManuallyPlanted;
+                    _fiveFoldEventBus = bus;
+                }
+            }
+            catch { }
+        }
+
+        private void AcquireCoverSelfBypass(TowerDefenseCharacterConfig cfg, out bool bypassed)
+        {
+            bypassed = false;
+            if (cfg == null || !GodotObject.IsInstanceValid(cfg)) return;
+            if (cfg.plantCoverSelf)
+            {
+                cfg.plantCoverSelf = false;
+                _coverSelfRestoreCounts[cfg] = _coverSelfRestoreCounts.TryGetValue(cfg, out int c) ? (c + 1) : 1;
+                bypassed = true;
+            }
+            else if (_coverSelfRestoreCounts.ContainsKey(cfg))
+            {
+                _coverSelfRestoreCounts[cfg] = _coverSelfRestoreCounts[cfg] + 1;
+                bypassed = true;
+            }
+        }
+
+        private void ReleaseCoverSelfBypassDeferred(TowerDefenseCharacterConfig cfg)
+        {
+            if (cfg == null) return;
+            Callable.From(() =>
+            {
+                if (!_coverSelfRestoreCounts.TryGetValue(cfg, out int c)) return;
+                if (c <= 1)
+                {
+                    _coverSelfRestoreCounts.Remove(cfg);
+                    if (GodotObject.IsInstanceValid(cfg))
+                    {
+                        cfg.plantCoverSelf = true;
+                    }
+                }
+                else
+                {
+                    _coverSelfRestoreCounts[cfg] = c - 1;
+                }
+            }).CallDeferred();
+        }
+
+        private void SpawnFiveFoldUseCellChain(
+            TowerDefensePacketConfig pkt,
+            Vector2I gridPos,
+            EconomyAccountId accountId,
+            int remaining,
+            TowerDefenseCharacterConfig coverSelfCfg)
+        {
+            if (_stopping || !_fiveFoldPlant || remaining <= 0 || pkt == null || !GodotObject.IsInstanceValid(pkt))
+            {
+                if (coverSelfCfg != null) ReleaseCoverSelfBypassDeferred(coverSelfCfg);
+                return;
+            }
+
+            Callable.From(() =>
+            {
+                if (_stopping || !_fiveFoldPlant || !GodotObject.IsInstanceValid(pkt))
+                {
+                    if (coverSelfCfg != null) ReleaseCoverSelfBypassDeferred(coverSelfCfg);
+                    return;
+                }
+
+                _isSpawningFiveFoldClone = true;
+                try
+                {
+                    pkt.Plant(gridPos, false, true, accountId, true, false, null);
+                }
+                catch { }
+                finally
+                {
+                    _isSpawningFiveFoldClone = false;
+                }
+
+                SpawnFiveFoldUseCellChain(pkt, gridPos, accountId, remaining - 1, coverSelfCfg);
+            }).CallDeferred();
+        }
+
+        private void OnFiveFoldPlantManuallyPlanted(TowerDefenseCharacter planted)
+        {
+            if (_stopping || !_fiveFoldPlant || _isSpawningFiveFoldClone) return;
+            if (planted == null || !GodotObject.IsInstanceValid(planted) || planted.die || planted.isDestroy) return;
+
+            var pkt = planted.packet;
+            if (pkt == null || !GodotObject.IsInstanceValid(pkt)) return;
+
+            var tdm = TowerDefenseManager.Instance;
+            if (tdm == null || !GodotObject.IsInstanceValid(tdm) || !tdm.IsGameRunning()) return;
+
+            EconomyAccountId accountId = default(EconomyAccountId);
+            try { accountId = tdm.GetLocalSunAccountId(); } catch { }
+
+            _isSpawningFiveFoldClone = true;
+            try
+            {
+                var plantObj = planted as TowerDefensePlant;
+                if (plantObj != null && GodotObject.IsInstanceValid(plantObj.targetPlant)
+                    && !plantObj.targetPlant.die && !plantObj.targetPlant.isDestroy
+                    && (pkt.requiresPlantTarget || pkt.RequiresFriendlyCharacterTarget))
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        pkt.PlantOnPlant(plantObj.targetPlant, false, accountId, false);
+                    }
+                    return;
+                }
+
+                if (plantObj != null && GodotObject.IsInstanceValid(plantObj.targetZombie)
+                    && !plantObj.targetZombie.die && !plantObj.targetZombie.isDestroy
+                    && pkt.canPlaceOnZombie)
+                {
+                    bool hyp = false;
+                    try { hyp = pkt.GetHypnoses(); } catch { }
+                    for (int i = 0; i < 4; i++)
+                    {
+                        pkt.PlantOnZombie(plantObj.targetZombie, hyp, false, accountId);
+                    }
+                    return;
+                }
+
+                if (pkt.requiresPlantTarget || pkt.RequiresFriendlyCharacterTarget)
+                {
+                    return;
+                }
+
+                var charCfg = pkt.characterConfig;
+                AcquireCoverSelfBypass(charCfg, out bool bypassedCoverSelf);
+                TowerDefenseCharacterConfig restoreCfg = bypassedCoverSelf ? charCfg : null;
+
+                if (pkt.plantUseCell)
+                {
+                    SpawnFiveFoldUseCellChain(pkt, planted.gridPos, accountId, 4, restoreCfg);
+                    return;
+                }
+
+                try
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        pkt.Plant(planted.gridPos, false, true, accountId, true, false, null);
+                    }
+                }
+                finally
+                {
+                    if (restoreCfg != null)
+                    {
+                        ReleaseCoverSelfBypassDeferred(restoreCfg);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                _isSpawningFiveFoldClone = false;
+            }
         }
 
         private string GivePacketToPlayer(string packetKey)
@@ -4674,6 +5753,8 @@ namespace PvzTrainerBridge
             AppendBool(sb, "dismemberEffect", _dismemberEffect, false);
             AppendBool(sb, "hammerFast", _hammerFast, false);
             AppendBool(sb, "shopFree", _shopFree, false);
+            AppendBool(sb, "clickEditHp", _clickEditHp, false);
+            AppendBool(sb, "fiveFoldPlant", _fiveFoldPlant, false);
             bool effectiveNoPause = _smartNoPause || IsInGameBackgrounderEnabled(GameSaveManager.Instance);
             AppendBool(sb, "smartNoPause", effectiveNoPause, false);
             sb.Append("}}");

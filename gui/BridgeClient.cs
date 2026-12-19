@@ -47,7 +47,7 @@ namespace PvzTrainerGui
     internal static class BridgeClient
     {
         public const string PipeName = "PVZHE_Trainer_Bridge_v1";
-        public const string ExpectedBridgeVersion = "1.7.0";
+        public const string ExpectedBridgeVersion = "1.8.0";
 
         private static readonly object PipeLock = new object();
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
