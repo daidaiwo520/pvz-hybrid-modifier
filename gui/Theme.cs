@@ -158,6 +158,7 @@ namespace PvzTrainerGui
                     try { targetProcName = System.IO.Path.GetFileNameWithoutExtension(gameExePath); } catch { }
                 }
 
+                int selfPid = System.Diagnostics.Process.GetCurrentProcess().Id;
                 var procs = System.Diagnostics.Process.GetProcesses();
                 IntPtr bestHwnd = IntPtr.Zero;
                 for (int i = 0; i < procs.Length; i++)
@@ -165,12 +166,15 @@ namespace PvzTrainerGui
                     var p = procs[i];
                     try
                     {
-                        if (p.MainWindowHandle == IntPtr.Zero) continue;
+                        if (p.Id == selfPid || p.MainWindowHandle == IntPtr.Zero) continue;
                         string pname = p.ProcessName ?? "";
+                        if (pname.IndexOf("修改器", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        if (pname.IndexOf("PVZHE_Trainer", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                         string title = p.MainWindowTitle ?? "";
                         bool matchName = !string.IsNullOrEmpty(targetProcName)
                             && string.Equals(pname, targetProcName, StringComparison.OrdinalIgnoreCase);
                         bool matchHeuristic = pname.IndexOf("植物大战僵尸", StringComparison.OrdinalIgnoreCase) >= 0
+                            || pname.IndexOf("PVZHE", StringComparison.OrdinalIgnoreCase) >= 0
                             || pname.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0
                             || title.IndexOf("植物大战僵尸", StringComparison.OrdinalIgnoreCase) >= 0;
                         if (matchName)

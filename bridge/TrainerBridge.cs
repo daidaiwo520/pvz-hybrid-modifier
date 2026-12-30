@@ -17,7 +17,7 @@ namespace PvzTrainerBridge
     public sealed class TrainerBridgeEntry : IXWModRuntimeEntry
     {
         public const string PipeName = @"\\.\pipe\PVZHE_Trainer_Bridge_v1";
-        public const string BridgeVersion = "1.8.0";
+        public const string BridgeVersion = "1.8.1";
 
         private const int CampPlant = 0;
         private const int CampZombie = 1;

@@ -317,6 +317,8 @@ namespace PvzTrainerGui
                         if (name.IndexOf("PVZHE_Trainer", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                         if ((!string.IsNullOrEmpty(expectedName) && string.Equals(name, expectedName, StringComparison.OrdinalIgnoreCase))
                             || name.IndexOf("植物大战僵尸杂交版", StringComparison.OrdinalIgnoreCase) >= 0
+                            || name.IndexOf("PVZHE", StringComparison.OrdinalIgnoreCase) >= 0
+                            || name.IndexOf("植物大战僵尸", StringComparison.OrdinalIgnoreCase) >= 0
                             || name.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             return true;
@@ -341,6 +343,11 @@ namespace PvzTrainerGui
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return "";
 
+            string[] keywords = { "植物大战僵尸杂交版", "PVZHE", "植物大战僵尸", "PlantsVsZombies" };
+            string bestExe = "";
+            int bestRank = int.MaxValue;
+            DateTime bestTime = DateTime.MinValue;
+
             try
             {
                 foreach (string exe in Directory.GetFiles(baseDir, "*.exe"))
@@ -348,10 +355,30 @@ namespace PvzTrainerGui
                     string name = Path.GetFileName(exe);
                     if (name.IndexOf("修改器", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                     if (name.IndexOf("PVZHE_Trainer", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                    if (name.IndexOf("植物大战僵尸杂交版", StringComparison.OrdinalIgnoreCase) >= 0
-                        || name.IndexOf("PlantsVsZombies", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (name.IndexOf("unins", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (name.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+                    int rank = int.MaxValue;
+                    for (int k = 0; k < keywords.Length; k++)
                     {
-                        return exe;
+                        if (name.IndexOf(keywords[k], StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            rank = k;
+                            break;
+                        }
+                    }
+                    if (rank == int.MaxValue) continue;
+
+                    DateTime mtime = DateTime.MinValue;
+                    try { mtime = File.GetLastWriteTimeUtc(exe); } catch { }
+
+                    if (rank < bestRank
+                        || (rank == bestRank && mtime > bestTime)
+                        || (rank == bestRank && mtime == bestTime && string.Compare(name, Path.GetFileName(bestExe), StringComparison.OrdinalIgnoreCase) > 0))
+                    {
+                        bestRank = rank;
+                        bestTime = mtime;
+                        bestExe = exe;
                     }
                 }
             }
@@ -359,7 +386,7 @@ namespace PvzTrainerGui
             {
                 TrainerLog.Error("ModInstaller.DetectGameExe", ex);
             }
-            return "";
+            return bestExe;
         }
 
         public static string DetectLastGameRenderingDriver()

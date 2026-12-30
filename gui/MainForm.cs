@@ -82,6 +82,7 @@ namespace PvzTrainerGui
         private const int HotkeyIdAddSun = 105;
         private const int HotkeyIdClearEnemy = 106;
 
+        private Label _lblGameVer;
         private Label _lblFooterMsg;
         private System.Windows.Forms.Timer _pollTimer;
         private int _requestInFlight;
@@ -543,19 +544,19 @@ namespace PvzTrainerGui
             BindDrag(lblTitle);
             header.Controls.Add(lblTitle);
 
-            var lblVer = new Label
+            _lblGameVer = new Label
             {
-                Text = "0.35",
+                Text = "0.35.1",
                 Font = Fonts.Caption,
                 ForeColor = Palette.TextMuted,
                 BackColor = Color.Transparent,
-                Bounds = R(156, 15, 36, 22),
+                Bounds = R(156, 15, 48, 22),
                 TextAlign = ContentAlignment.MiddleLeft
             };
-            BindDrag(lblVer);
-            header.Controls.Add(lblVer);
+            BindDrag(_lblGameVer);
+            header.Controls.Add(_lblGameVer);
 
-            _statusBadge = new StatusBadge { Bounds = R(202, 13, 196, 26) };
+            _statusBadge = new StatusBadge { Bounds = R(210, 13, 196, 26) };
             BindDrag(_statusBadge);
             header.Controls.Add(_statusBadge);
 
@@ -2587,6 +2588,15 @@ namespace PvzTrainerGui
             else if (_lastStatus.SceneKey == "editor") sceneShort = "编辑器";
             else if (_lastStatus.SceneKey == "sandbox") sceneShort = "沙盒";
             _statusBadge.SetState(true, "已连接 · " + sceneShort);
+            if (_lblGameVer != null && !string.IsNullOrWhiteSpace(_lastStatus.Version))
+            {
+                string verText = _lastStatus.Version.Trim();
+                if (verText.EndsWith(".0", StringComparison.Ordinal) && verText.Split('.').Length == 4)
+                {
+                    verText = verText.Substring(0, verText.Length - 2);
+                }
+                if (_lblGameVer.Text != verText) _lblGameVer.Text = verText;
+            }
 
             string sunLabel = zombieSide ? "当前脑光" : "当前阳光";
             if (_metricSun.Label != sunLabel)

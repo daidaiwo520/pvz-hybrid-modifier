@@ -24,7 +24,7 @@ if ([string]::IsNullOrWhiteSpace($csc)) {
     throw 'Could not locate .NET Framework 4.x csc.exe.'
 }
 
-Write-Host '[1/3] Compiling .NET 9 bridge ModAssembly.dll...'
+Write-Host '[1/3] Compiling .NET 10 bridge ModAssembly.dll...'
 dotnet "$root\compiler\RoslynCompile.dll" $gameData ModAssembly "$root\bridge\build\Runtime\ModAssembly.dll" "$root\bridge\TrainerBridge.cs"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
